@@ -437,8 +437,13 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
     let started = STARTED
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64);
+    // Atlas isn't OK while its database is gone: handles, PINs, receipts and trades all live there.
+    // The status code stays 200 so a dead database never makes Render restart an engine that can't boot.
+    let database = state.social.database_health().await;
+    let database_down = database["configured"] == true && database["ok"] != true;
     Json(serde_json::json!({
-        "ok": true,
+        "ok": !database_down,
+        "database": database,
         "commit": env::var("RENDER_GIT_COMMIT").unwrap_or_else(|_| "unknown".into()),
         "startedAtUnixMs": started,
         "memoryMb": mem.as_ref().map(|m| m.total),
