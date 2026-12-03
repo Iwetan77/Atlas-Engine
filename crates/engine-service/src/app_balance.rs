@@ -242,14 +242,14 @@ pub(super) async fn balance(
     let portfolio = portfolio(&state, &headers, &user).await?;
     let rate = fx_rate(&currency).await?;
     let open = positions::open_positions(&portfolio.trades);
-    let mut total = 0u128;
     let (spendable, trading) = pockets(&portfolio.holdings);
     let mut holdings = Vec::with_capacity(portfolio.holdings.len());
     let unsellable = near_intents::unsellable(&state).await;
+    // The total is what Home lists: cash and the coins they can sell. Gas and what a Max sale leaves
+    // (that chain's gas from then on) are theirs but not money they can spend, so neither counts.
+    let total = home_total(&portfolio.holdings, &unsellable)
+        .ok_or((StatusCode::BAD_GATEWAY, "portfolio value overflow".into()))?;
     for h in &portfolio.holdings {
-        total = total
-            .checked_add(h.value_usdc)
-            .ok_or((StatusCode::BAD_GATEWAY, "portfolio value overflow".into()))?;
         if hidden_from_home(h, &unsellable) {
             continue;
         }
@@ -267,12 +267,8 @@ pub(super) async fn balance(
             pnl_pct: positions::pnl_pct(h, &open),
         });
     }
-    // What pays the network fees is still theirs: bought from their cash, it counts in the total.
-    let (gas, gas_units) =
-        gas_tanks(&state, portfolio.gas_sol, &portfolio.evm, &currency, rate).await?;
-    total = total
-        .checked_add(gas_units)
-        .ok_or((StatusCode::BAD_GATEWAY, "portfolio value overflow".into()))?;
+    // What pays the network fees is shown on its own line, never in the total (Agba, 2026-12-03).
+    let (gas, _) = gas_tanks(&state, portfolio.gas_sol, &portfolio.evm, &currency, rate).await?;
     let as_of_unix_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(internal)?
@@ -287,6 +283,14 @@ pub(super) async fn balance(
         gas,
         as_of_unix_ms,
     }))
+}
+
+// The Home total in USDC units: every holding Home lists, and nothing it hides.
+fn home_total(holdings: &[Held], unsellable: &near_intents::Unsellable) -> Option<u128> {
+    holdings
+        .iter()
+        .filter(|h| !hidden_from_home(h, unsellable))
+        .try_fold(0u128, |sum, h| sum.checked_add(h.value_usdc))
 }
 
 // Spendable and Trading, in USDC units: the cash in the Base and the Solana wallet.
@@ -1442,6 +1446,22 @@ mod tests {
         );
         near_row.asset_id = "near:nep141:wrap.near".into();
         assert!(hidden(&near_row));
+        // Live 2026-12-03: Home said ₦370 with nothing listed. The total is only what Home lists: the
+        // cash, not the NEAR a Max sale left or the MON worth a fraction of a cent (gas is never in it).
+        let agba = [
+            held("cash", "base", "USDC", "wallet", 1_562, 1_562),
+            held("cash", "solana", "USDC", "wallet", 10_720, 10_720),
+            near_row.clone(),
+            held(
+                "crypto",
+                "monad",
+                "MON",
+                "wallet",
+                17_436_332_000_000_000,
+                155,
+            ),
+        ];
+        assert_eq!(home_total(&agba, &limits), Some(1_562 + 10_720));
         // What a NEAR Max sale leaves (0.011 NEAR) stays hidden even if NEAR's price makes it worth ₦100.
         assert!(hidden(&held(
             "crypto",
