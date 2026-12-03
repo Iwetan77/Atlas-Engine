@@ -373,6 +373,26 @@ impl SocialState {
     }
 }
 impl SocialState {
+    // /health: whether the database still answers. The client never reconnects, so once Postgres goes
+    // away (an expired Render database) handles, PINs, receipts and trades all fail until the database
+    // is back and the engine restarts. Only the state is reported, never the error text.
+    pub(super) async fn database_health(&self) -> Value {
+        let Some(pg) = &self.postgres else {
+            return json!({ "configured": false, "ok": false, "state": "not configured" });
+        };
+        let state = if pg.is_closed() {
+            "connection closed"
+        } else {
+            match tokio::time::timeout(Duration::from_secs(3), pg.simple_query("SELECT 1")).await {
+                Ok(Ok(_)) => "ok",
+                Ok(Err(_)) => "query failed",
+                Err(_) => "timed out",
+            }
+        };
+        json!({ "configured": true, "ok": state == "ok", "state": state })
+    }
+}
+impl SocialState {
     pub(super) async fn new() -> Result<Self, Box<dyn std::error::Error>> {
         let postgres = if let Ok(url) = env::var("DATABASE_URL") {
             let (client, connection) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await?;
