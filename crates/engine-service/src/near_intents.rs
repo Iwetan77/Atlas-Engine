@@ -3198,9 +3198,14 @@ async fn ref_buy_quote(
         true,
     );
     let first = state.near.client.quote(&request).await.map_err(venue)?;
-    // NEAR kept back for this coin's later sale: only what the wallet is missing of the reserve, so
-    // repeat buys don't pile NEAR up. It's bought on top of the coin, never out of `amount`.
-    let keep = NEAR_GAS_RESERVE.saturating_sub(near_native(&state, &destination).await?);
+    // NEAR kept back for the swap here and this coin's later sale: only what the wallet is missing of
+    // the reserve or the swap's room, whichever is more, so repeat buys don't pile NEAR up. It's bought
+    // on top of the coin, never out of `amount`.
+    let (native, room) = tokio::join!(
+        near_native(&state, &destination),
+        near_ref_room(&state, &destination)
+    );
+    let keep = room?.max(NEAR_GAS_RESERVE).saturating_sub(native?);
     let gas_usdc = gas_cost(
         keep,
         amount,
@@ -3391,15 +3396,47 @@ fn sale_room(storage_bytes: u64, p: NearPrices) -> u128 {
         + (NEAR_SALE_PREPAID_GAS + NEAR_SALE_EXEC_GAS) * p.gas.max(p.purchase)
         + 1
 }
-// What a Ref sale's transactions need in the wallet: the swap's 180 Tgas (0.018 NEAR, mostly refunded)
-// and token storage, then the cashout's 0.01.
-const NEAR_REF_SALE_GAS: u128 = 30_000_000_000_000_000_000_000;
+// A Ref swap (ft_transfer_call into v2.ref-finance.near) prepays NEAR_REF_SWAP_GAS, and NEAR holds that
+// back at min_gas_purchase_price until the swap ends: 0.15 NEAR at today's 0.001 NEAR per Tgas, of
+// which about 0.0025 NEAR is spent and the rest comes back. At 180 Tgas against a 0.03 NEAR top-up, Ref
+// sales were refused for want of NEAR. One-pool swaps on mainnet (2026-12-03): the token keeps 19 to 42
+// Tgas of it, Ref's ft_on_transfer burns up to 9.7 and reserves 25 for paying out wNEAR, or 50 when it
+// also updates its price oracle, so the most any of them needed was about 102 Tgas. Short of it, Ref
+// refuses before swapping and the tokens go back. Must match REF_SWAP_GAS in ref-swap.mjs.
+const NEAR_REF_SWAP_GAS: u128 = 150_000_000_000_000;
+const NEAR_REF_SWAP_EXEC_GAS: u128 = 2_000_000_000_000; // the call's own execution fee (about 0.9 Tgas)
+const NEAR_REF_SWAP_SEND_GAS: u128 = 1_000_000_000_000; // converting the transaction (about 0.3 Tgas)
+                                                        // Storage the steps before a swap may pay: the coin's registration (the bridge refuses more than 0.01
+                                                        // NEAR) and wNEAR's (0.00125).
+const NEAR_REF_REGISTRATIONS: u128 = 11_250_000_000_000_000_000_000;
+// What a wallet needs to run a Ref swap: its own storage, registrations, and the prepaid gas NEAR holds
+// back. The cash-out after a sale needs less (sale_room). The bridge's refSwapRoom is the same formula.
+fn ref_swap_room(storage_bytes: u64, p: NearPrices) -> u128 {
+    u128::from(storage_bytes) * p.per_byte
+        + NEAR_REF_REGISTRATIONS
+        + NEAR_REF_SWAP_SEND_GAS * p.gas
+        + (NEAR_REF_SWAP_GAS + NEAR_REF_SWAP_EXEC_GAS) * p.gas.max(p.purchase)
+        + 1
+}
+async fn near_ref_room(state: &AppState, account: &str) -> Result<u128, ApiError> {
+    let (body, prices) = tokio::join!(
+        near_query(
+            state,
+            json!({"request_type":"view_account","finality":"final","account_id":account}),
+        ),
+        near_prices(state),
+    );
+    let storage = body?["result"]["storage_usage"]
+        .as_u64()
+        .ok_or_else(|| venue("Your NEAR balance is temporarily unavailable"))?;
+    Ok(ref_swap_room(storage, prices?))
+}
 // 1Click's smallest swap into NEAR (checked 8 Oct).
 const NEAR_GAS_MIN_USDC: u128 = 150_000;
 
 // Selling a NEAR coin pays NEAR's network fee from the NEAR wallet. A wallet without `need` of it gets
-// NEAR first, bought from the user's cash: never asked of them, and up to NEAR_GAS_RESERVE, enough
-// for this sale and the next few, which stays in the balance. The USDC (units) to swap, or None when
+// NEAR first, bought from the user's cash: never asked of them, and up to `need` or NEAR_GAS_RESERVE,
+// whichever is more, enough for this sale and the next few, which stays in the balance. The USDC (units) to swap, or None when
 // the wallet has enough.
 async fn sale_gas(
     state: &AppState,
@@ -3420,7 +3457,7 @@ async fn sale_gas(
         .filter(|p| *p > 0.0)
         .ok_or_else(|| venue("Selling is unavailable for a moment. Try again shortly."))?;
     Ok(Some(gas_usdc(
-        NEAR_GAS_RESERVE.saturating_sub(native),
+        need.max(NEAR_GAS_RESERVE).saturating_sub(native),
         near_usd,
     )))
 }
@@ -5392,7 +5429,7 @@ async fn ref_sell_quote(
     // NEAR for the fees: bought first when the wallet is short (see sale_gas); otherwise the proceeds
     // top the reserve up only by what it's missing, so repeat sales don't pile NEAR up. Execution keeps
     // the same (`keep`).
-    let gas_first = sale_gas(&state, &recipient, NEAR_REF_SALE_GAS).await?;
+    let gas_first = sale_gas(&state, &recipient, near_ref_room(&state, &recipient).await?).await?;
     let keep = match gas_first {
         Some(_) => 0,
         None => NEAR_GAS_RESERVE.saturating_sub(near_native(&state, &recipient).await?),
@@ -8001,9 +8038,12 @@ pub(super) async fn status(
                     } else if let Some(sale) = current.then_sell.clone() {
                         // The NEAR for the sale's fees is in (read from the chain, as the bridge
                         // will): the intent becomes the sale.
-                        if near_native(&state, &sale.near_wallet).await?
-                            < near_sale_room(&state, &sale.near_wallet).await?
-                        {
+                        let room = if sale.sale.as_ref().is_some_and(|s| s.network == "near") {
+                            near_ref_room(&state, &sale.near_wallet).await?
+                        } else {
+                            near_sale_room(&state, &sale.near_wallet).await?
+                        };
+                        if near_native(&state, &sale.near_wallet).await? < room {
                             return Ok(Json(current.status.clone()));
                         }
                         become_sale(&mut current, sale);
@@ -8720,7 +8760,8 @@ async fn received_funds_available(
     if swap.network == "near" {
         let native = near_native(state, owner).await?;
         let wrapped = ft_balance(state, WRAP_NEAR, owner).await?;
-        return Ok(wrapped + native.saturating_sub(NEAR_GAS_RESERVE) >= swap.sui_in);
+        let room = near_ref_room(state, owner).await?;
+        return Ok(wrapped + native.saturating_sub(room) >= swap.sui_in);
     }
     let balance = bridge(state, headers, "/sui/balance", json!({})).await?;
     Ok(balance["address"].as_str() == Some(owner)
@@ -9326,6 +9367,33 @@ mod tests {
         // Now: 14 Tgas prepaid at most, and the room NEAR holds back.
         let room = sale_room(182, p);
         assert!(balance - cost(14 * t, balance - room) >= storage);
+    }
+
+    #[test]
+    fn a_ref_swap_has_the_near_it_prepays_and_never_less_than_the_heaviest_swap_seen() {
+        let t = 1_000_000_000_000u128;
+        let p = NearPrices {
+            gas: 100_000_000,
+            per_byte: 10_000_000_000_000_000_000,
+            purchase: 1_000_000_000,
+        };
+        // Mainnet 2026-12-03: the token's share (42, meta-pool.near) + Ref's burn (9.7) + its reserved
+        // steps (50 with its oracle update), with room to spare.
+        assert!(NEAR_REF_SWAP_GAS >= 102 * t + 40 * t);
+        let room = ref_swap_room(182, p);
+        assert_eq!(
+            room,
+            182 * p.per_byte + NEAR_REF_REGISTRATIONS + t * p.gas + 152 * t * p.purchase + 1
+        );
+        // What failed: 180 Tgas held back 0.18 NEAR against a 0.03 NEAR top-up.
+        assert!(180 * t * p.purchase > 30_000_000_000_000_000_000_000);
+        // The NEAR bought first now covers the swap, and the cash-out after it.
+        assert!(room > NEAR_GAS_RESERVE && room > sale_room(182, p));
+        assert_eq!(
+            room.max(NEAR_GAS_RESERVE)
+                .saturating_sub(20_000_000_000_000_000_000_000),
+            room - 20_000_000_000_000_000_000_000
+        );
     }
 
     #[test]
