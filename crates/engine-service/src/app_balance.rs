@@ -208,15 +208,18 @@ async fn arc_balance(wallet: &str) -> Result<u128, ApiError> {
 }
 // Home never lists what only pays network fees or can't be sold: Robinhood Chain's ETH (gas, not a coin
 // Atlas sells), a chain's own coin in an amount no bigger than what a sale there needs for itself (what a
-// Max sale leaves, whatever the coin's price), and a coin worth under a cent. All still count in the total,
-// like the SOL and ETH gas.
+// Max sale leaves, whatever the coin's price), and a coin worth under a cent. What a Max sale leaves is that
+// chain's gas from then on, spent first by the next trade there, like the SOL and ETH gas: it still counts
+// in the total, never as an asset.
 fn hidden_from_home(h: &Held, unsellable: &near_intents::Unsellable) -> bool {
     let wallet_coin = h.location == "wallet" && h.kind != "cash";
     let gas = wallet_coin && h.chain == "robinhood" && h.kind == "crypto";
     let too_little = match (h.chain.as_str(), h.symbol.as_str()) {
         ("sui", "SUI") => h.units <= unsellable.sui,
         ("monad", "MON") => h.units <= unsellable.monad,
-        ("near", "NEAR") => h.units <= unsellable.near,
+        // NEAR's row is named wNEAR (1Click's name for it); its id is the wNEAR contract either way.
+        ("near", "NEAR" | "wNEAR") => h.units <= unsellable.near,
+        ("near", _) if h.asset_id.ends_with("wrap.near") => h.units <= unsellable.near,
         _ => false,
     };
     wallet_coin && (gas || too_little || h.value_usdc < 10_000)
@@ -1425,9 +1428,20 @@ mod tests {
         let limits = near_intents::Unsellable {
             sui: 2_000_000,
             monad: 10_000_000_000_000_000,
-            near: 15_320_000_000_000_000_000_000,
+            near: 22_420_000_000_000_000_000_000,
         };
         let hidden = |h: &Held| hidden_from_home(h, &limits);
+        // Live 2026-10-23: a NEAR Max sale left 0.01922 NEAR (₦128) in a row named wNEAR, and it showed.
+        let mut near_row = held(
+            "crypto",
+            "near",
+            "wNEAR",
+            "wallet",
+            19_220_391_091_574_602_000_000,
+            94_000,
+        );
+        near_row.asset_id = "near:nep141:wrap.near".into();
+        assert!(hidden(&near_row));
         // What a NEAR Max sale leaves (0.011 NEAR) stays hidden even if NEAR's price makes it worth ₦100.
         assert!(hidden(&held(
             "crypto",
