@@ -400,6 +400,7 @@ impl SocialState {
                 if let Err(error) = connection.await {
                     eprintln!("social database connection ended: {error}");
                 }
+                database_lost();
             });
             client
                 .batch_execute(

@@ -375,6 +375,7 @@ impl HlState {
                 if let Err(error) = connection.await {
                     eprintln!("hyperliquid database connection ended: {error}");
                 }
+                database_lost();
             });
             client
                 .batch_execute(

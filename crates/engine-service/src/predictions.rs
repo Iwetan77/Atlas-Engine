@@ -17,6 +17,7 @@ impl PredictionState {
                 if connection.await.is_err() {
                     eprintln!("predictions database connection ended");
                 }
+                database_lost();
             });
             client
                 .batch_execute(

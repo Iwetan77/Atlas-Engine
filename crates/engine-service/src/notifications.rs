@@ -45,6 +45,7 @@ impl NotificationState {
                 if connection.await.is_err() {
                     eprintln!("Notification database connection ended");
                 }
+                database_lost();
             });
             client.batch_execute("CREATE TABLE IF NOT EXISTS atlas_notifications(
                 id TEXT PRIMARY KEY, owner TEXT NOT NULL, event_key TEXT NOT NULL, title TEXT NOT NULL,

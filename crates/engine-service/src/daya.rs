@@ -252,6 +252,7 @@ impl DayaState {
                 if connection.await.is_err() {
                     eprintln!("daya database connection ended");
                 }
+                database_lost();
             });
             pg.batch_execute(
                 "CREATE TABLE IF NOT EXISTS atlas_daya_ramps (funding_account TEXT PRIMARY KEY,

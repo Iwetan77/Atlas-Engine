@@ -124,6 +124,7 @@ impl AlertState {
                 if connection.await.is_err() {
                     eprintln!("Price alerts database connection ended");
                 }
+                database_lost();
             });
             client.batch_execute("CREATE TABLE IF NOT EXISTS atlas_price_alerts(
                 id TEXT PRIMARY KEY,owner TEXT NOT NULL,asset_id TEXT NOT NULL,symbol TEXT NOT NULL,

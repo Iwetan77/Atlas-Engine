@@ -356,6 +356,7 @@ impl HistoryStore {
                 if connection.await.is_err() {
                     eprintln!("history database connection ended");
                 }
+                database_lost();
             });
             pg.batch_execute("CREATE TABLE IF NOT EXISTS atlas_receipts (id TEXT PRIMARY KEY, owner TEXT NOT NULL, payload TEXT NOT NULL);
                 CREATE INDEX IF NOT EXISTS atlas_receipts_owner ON atlas_receipts(owner);

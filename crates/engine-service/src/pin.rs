@@ -87,6 +87,7 @@ impl PinState {
                 if connection.await.is_err() {
                     eprintln!("transaction PIN database connection ended");
                 }
+                database_lost();
             });
             client.batch_execute(
                 "CREATE TABLE IF NOT EXISTS atlas_transaction_pins (
