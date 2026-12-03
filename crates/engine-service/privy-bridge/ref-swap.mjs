@@ -8,10 +8,22 @@ export const REF = 'v2.ref-finance.near';
 export const WRAP = 'wrap.near';
 // rpc.mainnet.near.org is deprecated and refuses requests: FastNEAR's public endpoints instead.
 const RPC = process.env.ATLAS_NEAR_MAINNET_RPC_URL ?? 'https://free.rpc.fastnear.com';
-export const GAS_RESERVE = 50000000000000000000000n; // 0.05 NEAR, including storage (Ref swaps).
-// What a Ref sale needs in the wallet (the engine's NEAR_REF_SALE_GAS, which it tops up to from cash):
-// the swap's 180 Tgas, mostly refunded, token storage, then the cash-out's 0.01.
-export const REF_SALE_GAS = 30000000000000000000000n; // 0.03 NEAR
+export const GAS_RESERVE = 50000000000000000000000n; // 0.05 NEAR kept between sales (the engine's NEAR_GAS_RESERVE).
+// A Ref swap prepays REF_SWAP_GAS, which NEAR holds back at min_gas_purchase_price until it ends (0.15
+// NEAR today; about 0.0025 is spent, the rest comes back). Measured on mainnet 2026-12-03, one-pool swaps
+// needed at most about 102 Tgas: the token keeps 19 to 42, Ref burns up to 9.7 and reserves 25 to pay out
+// wNEAR, or 50 when it also updates its price oracle. Short of it, Ref refuses before swapping and the
+// tokens go back. The engine's NEAR_REF_SWAP_GAS and ref_swap_room match these.
+export const REF_SWAP_GAS = 150000000000000n;
+const REF_SWAP_EXEC_GAS = 2000000000000n; // the call's own execution fee (about 0.9 Tgas)
+const REF_SWAP_SEND_GAS = 1000000000000n; // converting the transaction (about 0.3 Tgas), at the gas price
+// What a wallet needs to run a Ref swap: its storage, the registrations still to pay before it, and the
+// prepaid gas NEAR holds back.
+export function refSwapRoom(view,{gasPrice,perByte,purchasePrice},registrations){
+  if(!Number.isSafeInteger(view?.storage_usage))throw new Error('NEAR account unavailable');
+  const held=gasPrice>purchasePrice?gasPrice:purchasePrice;
+  return BigInt(view.storage_usage)*perByte+registrations+REF_SWAP_SEND_GAS*gasPrice+(REF_SWAP_GAS+REF_SWAP_EXEC_GAS)*held+1n;
+}
 // A sale straight to cash: one transaction (register the wallet on wNEAR the first time, wrap, register
 // 1Click's fresh deposit address, transfer). Before running it NEAR holds back its prepaid gas at
 // least at min_gas_purchase_price (0.001 NEAR per Tgas since protocol 85, ten times what gas costs; the
@@ -172,7 +184,7 @@ export function swapCall(q){
   account(q.tokenIn);account(q.tokenOut);
   if(!Number.isSafeInteger(q.poolId)||q.poolId<0||BigInt(q.amountIn)<=0n||BigInt(q.minimumOut)<=0n)throw new Error('invalid quote');
   return call('ft_transfer_call',{receiver_id:REF,amount:q.amountIn,msg:JSON.stringify({force:0,actions:[{
-    pool_id:q.poolId,token_in:q.tokenIn,token_out:q.tokenOut,amount_in:q.amountIn,min_amount_out:q.minimumOut}]})},180000000000000n,1n);
+    pool_id:q.poolId,token_in:q.tokenIn,token_out:q.tokenOut,amount_in:q.amountIn,min_amount_out:q.minimumOut}]})},REF_SWAP_GAS,1n);
 }
 export function transactionId(bytes,sha256){return toBase58(sha256(bytes));}
 // The nonce after both what the chain reports and what this run already used.
@@ -211,6 +223,13 @@ async function sendCall(wallet,receiver,actions,rawSign,expires,chain={}){
   if(!response.ok||result.error||result.result?.status?.Failure)throw new Error('transaction outcome unavailable');
   return result.result;
 }
+// The storage deposit `token` still needs from `owner` before it can hold the token (0 when registered).
+async function registration(token,owner){
+  if(await view(token,'storage_balance_of',{account_id:owner}))return 0n;
+  const minimum=BigInt((await view(token,'storage_balance_bounds')).min);
+  if(minimum>10000000000000000000000n)throw new Error('token storage cost is too high');
+  return minimum;
+}
 async function storage(wallet,token,rawSign,expires,chain){
   if(await view(token,'storage_balance_of',{account_id:wallet.address}))return;
   const bounds=await view(token,'storage_balance_bounds');
@@ -248,10 +267,13 @@ export async function prepareRef({intentId,wallet,userId,userJwt,accessToken}){
   const scope=await salePermission({intentId,wallet,userId,userJwt,accessToken});
   if(scope.network!=='near'||!['buy','sell'].includes(scope.side))throw new Error('invalid swap permission');
   const sell=scope.side==='sell';account(scope.coinType);
-  const balance=BigInt((await rpc('query',{request_type:'view_account',finality:'final',account_id:wallet.address})).amount);
-  if(balance<(sell?REF_SALE_GAS:GAS_RESERVE))throw new Error('not enough for the network fee');
+  const [nearAccount,prices,registrations]=await Promise.all([
+    rpc('query',{request_type:'view_account',finality:'final',account_id:wallet.address}),nearPrices(),
+    Promise.all((sell?[WRAP]:[scope.coinType,WRAP]).map(t=>registration(t,wallet.address))).then(r=>r.reduce((a,b)=>a+b,0n))]);
+  const balance=BigInt(nearAccount.amount),room=refSwapRoom(nearAccount,prices,registrations);
+  if(balance<room)throw new Error('not enough for the network fee');
   const held=BigInt(await view(sell?scope.coinType:WRAP,'ft_balance_of',{account_id:wallet.address}));
-  if(sell?held<BigInt(scope.amount):held+balance-GAS_RESERVE<BigInt(scope.amount))throw new Error('holding changed');
+  if(sell?held<BigInt(scope.amount):held+balance-room<BigInt(scope.amount))throw new Error('holding changed');
   const q=await quoteRef(scope.coinType,scope.amount,sell);
   if(BigInt(q.minimumOut)<BigInt(scope.minimumOut))throw new Error('price changed');
   // Use the confirmed floor, never a later lower minimum.
@@ -270,8 +292,9 @@ export async function commitRef({saleId,scope,wallet,userId,userJwt,rawSign}){
       const held=BigInt(await view(WRAP,'ft_balance_of',{account_id:wallet.address}));
       const wrap=BigInt(q.amountIn)>held?BigInt(q.amountIn)-held:0n;
       if(wrap>0n){
-        const native=BigInt((await rpc('query',{request_type:'view_account',finality:'final',account_id:wallet.address})).amount);
-        if(native<wrap+GAS_RESERVE)throw new Error('not enough for the network fee');
+        const [nearAccount,prices]=await Promise.all([
+          rpc('query',{request_type:'view_account',finality:'final',account_id:wallet.address}),nearPrices()]);
+        if(BigInt(nearAccount.amount)<wrap+refSwapRoom(nearAccount,prices,0n))throw new Error('not enough for the network fee');
         await sendCall(wallet,WRAP,[call('near_deposit',{},30000000000000n,wrap)],rawSign,expires,chain);
       }
     }

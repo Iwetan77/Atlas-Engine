@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
-import {tokenTransfers,nearFailure,wrapActions,prepareCashout,transaction,swapCall,directPools,indexedPool,receivedToken,account,nextNonce,checkCashoutQuote,sentToken,cashDestination,available,wrapFirst,depositActions,GAS_RESERVE,saleRoom,STORAGE_GAS,WRAP_GAS,transferGas} from './ref-swap.mjs';
+import {tokenTransfers,nearFailure,wrapActions,prepareCashout,transaction,swapCall,directPools,indexedPool,receivedToken,account,nextNonce,checkCashoutQuote,sentToken,cashDestination,available,wrapFirst,depositActions,GAS_RESERVE,saleRoom,refSwapRoom,REF_SWAP_GAS,STORAGE_GAS,WRAP_GAS,transferGas} from './ref-swap.mjs';
 import {PreparedSales} from './prepared-sale.mjs';
 const fixture=name=>JSON.parse(readFileSync(new URL('./fixtures/'+name,import.meta.url)));
 test('NEAR encoding matches the official near-api-js 7.3.1 vector',()=>{
@@ -256,4 +256,18 @@ test('a NEAR sale that went through is recognised from wNEAR\'s plain transfer l
     'EVENT_JSON:{"standard":"nep141","version":"1.0.0","event":"ft_transfer","data":[{"old_owner_id":"a.near","new_owner_id":"b.near","amount":"5"}]}']}}]};
   assert.equal(sentToken(both, 'tok.near', 'a.near', 'b.near'), 5n);
   assert.deepEqual(tokenTransfers({receipts_outcome: [{outcome: {executor_id: 'tok.near', status: {Failure: {}}, logs: ['Transfer 5 from a.near to b.near']}}]}, 'tok.near'), []);
+});
+test('a Ref swap prepays enough for the heaviest swap seen, and the wallet must hold what NEAR holds back for it',()=>{
+  const T=1000000000000n,prices={gasPrice:100000000n,perByte:10000000000000000000n,purchasePrice:1000000000n};
+  // Mainnet 2026-12-03: the token's share (42, meta-pool.near) + Ref's burn (9.7) + its reserved steps (50).
+  assert.ok(REF_SWAP_GAS>=102n*T+40n*T);
+  assert.equal(swapCall(fixture('ref-quote.json').sell).gas,String(REF_SWAP_GAS));
+  // A registered wallet with 182 bytes: storage, then 152 Tgas held at 0.001 NEAR per Tgas, then sending.
+  const room=refSwapRoom({storage_usage:182},prices,0n);
+  assert.equal(room,1820000000000000000000n+152n*T*1000000000n+T*100000000n+1n);
+  // The old 0.03 NEAR top-up couldn't cover it, nor the old 180 Tgas swap even 0.05.
+  assert.ok(room>30000000000000000000000n&&180n*T*1000000000n>50000000000000000000000n);
+  // A first sale also pays wNEAR's registration before the swap.
+  assert.equal(refSwapRoom({storage_usage:182},prices,1250000000000000000000n),room+1250000000000000000000n);
+  assert.throws(()=>refSwapRoom({},prices,0n),/unavailable/);
 });
