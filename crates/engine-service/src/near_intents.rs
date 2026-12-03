@@ -180,6 +180,10 @@ struct SuiSale {
     // whole reserve.
     #[serde(default)]
     keep: Option<u128>,
+    // The SUI a Sui coin sale needs in its wallet before it starts (sui_sale_need). A sale whose SUI
+    // was bought first waits for this much to land.
+    #[serde(default)]
+    gas_need: Option<u128>,
 }
 // A swap's proceeds left for the cash-out: what the quote said to keep for gas comes off, the same
 // amount at execution (older sales, without it, keep the whole reserve).
@@ -199,6 +203,23 @@ const NOT_SENT: &str = "The payment didn't go through, so nothing left your bala
 const SUI_GAS_RESERVE: u128 = 20_000_000;
 // Room for one SUI transfer's network fee (its gas budget was 0.0002 SUI on mainnet, 2026-10-23).
 const SUI_SALE_GAS: u128 = 2_000_000;
+// Selling a Sui coin starts with a Cetus swap into SUI, whose gas is paid in SUI the wallet already
+// has: without it the swap can't be signed. What it needs first is the swap's gas budget, which the
+// bridge measures for this sale's route (0.0002 to 0.0236 SUI across real holdings, 2026-12-03), with
+// half again for a route that changes before signing, and the cash-out's own fee after it. When the
+// wallet hasn't enough for the bridge to measure (no budget), it needs SUI_SALE_GAS_UNKNOWN: more
+// than any sale has needed. Must match SALE_GAS_UNKNOWN_BELOW in sui-swap.mjs.
+const SUI_SALE_GAS_UNKNOWN: u128 = 50_000_000;
+fn sui_sale_need(budget: Option<u128>) -> u128 {
+    budget.map_or(SUI_SALE_GAS_UNKNOWN, |b| b + b / 2) + SUI_SALE_GAS
+}
+// 1Click's smallest swap into SUI: 0.15 USDC, which bought 0.23 SUI (2026-12-03).
+const SUI_GAS_MIN_USDC: u128 = 150_000;
+// USDC (units) that buys `missing` MIST at `sui_usd`, with room for the swap's price.
+fn sui_gas_usdc(missing: u128, sui_usd: f64) -> u128 {
+    let usdc = (missing as f64 / 1e9 * sui_usd * 1.15 * 1e6).ceil() as u128;
+    usdc.max(SUI_GAS_MIN_USDC)
+}
 // Amounts of a chain's own coin too small to sell: no more than what a sale there needs for itself.
 // Home leaves them out whatever the coin's price, since they can't be sold (Agba: never show reserves).
 pub(super) struct Unsellable {
@@ -4217,6 +4238,7 @@ async fn near_coin_sell_quote(
                 amount,
                 minimum_sui: minimum,
                 keep: None,
+                gas_need: None,
             }),
             asset_id: req.asset_id.clone(),
             monad_sale: false,
@@ -4517,24 +4539,50 @@ async fn sui_coin_sell_quote(
         .ok_or_else(|| bad("Amount too large"))?
         / 10u128.pow(decimals);
     markets::check_sale_limits(value, &req.amount.currency, rate, req.all)?;
-    let routed = bridge(
-        &state,
-        &headers,
-        "/sui/sale/quote",
-        json!({"coinType":coin,"amount":amount.to_string()}),
-    )
-    .await?;
+    // The route (with its gas measured) and the SUI the wallet holds, asked together.
+    let (routed, sui_now) = tokio::join!(
+        bridge(
+            &state,
+            &headers,
+            "/sui/sale/quote",
+            json!({"coinType":coin,"amount":amount.to_string()}),
+        ),
+        sui_native(&state, &headers, &recipient),
+    );
+    let routed = routed?;
     if routed["userId"].as_str() != Some(&user.user_id)
         || routed["address"].as_str() != Some(&recipient)
     {
         return Err(venue("Sale wallet did not match"));
     }
-    // The proceeds top the SUI reserve up only by what it's missing, so a sale doesn't keep 0.02 SUI of
-    // them every time; execution keeps the same (`keep`).
-    let sui_now = sui_native(&state, &headers, &recipient)
-        .await
-        .ok_or_else(|| venue("Your balance is temporarily unavailable"))?;
-    let keep = SUI_GAS_RESERVE.saturating_sub(sui_now);
+    let budget = match &routed["gasBudget"] {
+        Value::Null => None,
+        v => Some(
+            v.as_str()
+                .and_then(|b| b.parse::<u128>().ok())
+                .ok_or_else(|| venue("Selling is unavailable for a moment. Try again shortly."))?,
+        ),
+    };
+    let sui_now = sui_now.ok_or_else(|| venue("Your balance is temporarily unavailable"))?;
+    // A wallet without the SUI for the swap gets it first, bought from the user's cash (as a NEAR sale
+    // does; never asked of them): the sale's own gas, which stays there for the next ones.
+    let need = sui_sale_need(budget);
+    let gas_first = if sui_now < need {
+        let sui_usd = Some(token_usd(&token))
+            .filter(|p| *p > 0.0)
+            .ok_or_else(|| venue("Selling is unavailable for a moment. Try again shortly."))?;
+        Some(sui_gas_usdc(need - sui_now, sui_usd))
+    } else {
+        None
+    };
+    // Otherwise the proceeds top the SUI reserve up only by what it's missing, so a sale doesn't keep
+    // 0.02 SUI of them every time; execution keeps the same (`keep`). SUI bought first already covers
+    // the cash-out's fee, so then all the proceeds go to cash.
+    let keep = if gas_first.is_some() {
+        0
+    } else {
+        SUI_GAS_RESERVE.saturating_sub(sui_now)
+    };
     let output = routed["amountOut"]
         .as_str()
         .and_then(|v| v.parse::<u128>().ok())
@@ -4592,11 +4640,12 @@ async fn sui_coin_sell_quote(
                 amount,
                 minimum_sui: min_sui,
                 keep: Some(keep),
+                gas_need: Some(need),
             }),
             asset_id: req.asset_id.clone(),
             monad_sale: false,
             relayed: false,
-            gas_first: None,
+            gas_first,
             everything: false,
         },
     );
@@ -4752,6 +4801,7 @@ async fn ref_sell_quote(
                 amount,
                 minimum_sui: min_sui,
                 keep: Some(keep),
+                gas_need: None,
             }),
             asset_id: req.asset_id.clone(),
             monad_sale: false,
@@ -4820,6 +4870,7 @@ pub(super) async fn sale_permission(
             amount: swap.sui_in,
             minimum_sui: swap.expected_out * 99 / 100,
             keep: None,
+            gas_need: None,
         }
     } else {
         intent.sale.clone().ok_or_else(|| bad("Not a coin sale"))?
@@ -5668,10 +5719,11 @@ async fn execute_sui_sell(
         "transactions":transactions,"expiresAtUnixMs":expires
     })))
 }
-// A NEAR sale from a wallet short of NEAR for its fees: the plan first swaps `usdc` of the user's cash
-// into NEAR (1Click, to the NEAR wallet: a Base transfer, or Relay from Solana); once it has landed
-// the same intent becomes the sale (see become_sale), which the app signs under this confirmation
-// (/next). The confirmation shows the sale; gas isn't something anyone is asked about.
+// A NEAR or Sui coin sale from a wallet short of that chain's coin for its fees: the plan first swaps
+// `usdc` of the user's cash into NEAR or SUI (1Click, to that wallet: a Base transfer, or Relay from
+// Solana); once it has landed the same intent becomes the sale (see become_sale), which the app signs
+// under this confirmation (/next). The confirmation shows the sale; gas isn't something anyone is
+// asked about.
 async fn execute_sale_after_gas(
     state: &AppState,
     user: &app_balance::VerifiedWallets,
@@ -5679,13 +5731,18 @@ async fn execute_sale_after_gas(
     usdc: u128,
 ) -> Result<Json<Value>, ApiError> {
     let unavailable = || venue("Selling is unavailable for a moment. Try again shortly.");
-    let near = state
-        .near
-        .tokens()
-        .await?
-        .into_iter()
-        .find(|t| t.blockchain == "near" && t.contract_address.as_deref() == Some(WRAP_NEAR))
-        .ok_or_else(unavailable)?;
+    // A Sui coin sale's asset is SUI itself, what its cash-out sells.
+    let gas = if quote.sale.as_ref().is_some_and(|s| s.network == "sui") {
+        quote.asset.clone()
+    } else {
+        state
+            .near
+            .tokens()
+            .await?
+            .into_iter()
+            .find(|t| t.blockchain == "near" && t.contract_address.as_deref() == Some(WRAP_NEAR))
+            .ok_or_else(unavailable)?
+    };
     let rate = app_balance::fx_rate(&quote.currency).await?;
     let (wallet, from_solana, _, origin) =
         pay_from(state, user, usdc, &quote.currency, rate, Pocket::Trading).await?;
@@ -5695,7 +5752,7 @@ async fn execute_sale_after_gas(
     let units = usdc.to_string();
     let request = QuoteRequest::exact_input(
         origin,
-        &near.asset_id,
+        &gas.asset_id,
         &units,
         &quote.recipient,
         refund_to(user, &wallet, origin),
@@ -5754,7 +5811,7 @@ async fn execute_sale_after_gas(
                 expected_data,
                 deposit_address: deposit,
                 deposit_memo: fresh.deposit_memo,
-                asset: Some(near),
+                asset: Some(gas),
                 expires,
                 status: markets::IntentStatus {
                     intent_id: intent_id.clone(),
@@ -6960,14 +7017,23 @@ pub(super) async fn status(
                         current.expires = now() + 180_000;
                         // The coins wait in the user's wallet until their phone approves /next.
                     } else if let Some(sale) = current.then_sell.clone() {
-                        // The NEAR for the sale's fees is in (read from the chain, as the bridge
-                        // will): the intent becomes the sale.
-                        let room = if sale.sale.as_ref().is_some_and(|s| s.network == "near") {
-                            near_ref_room(&state, &sale.near_wallet).await?
+                        // The NEAR or SUI for the sale's fees is in (read from the chain, as the
+                        // bridge will): the intent becomes the sale.
+                        let network = sale.sale.as_ref().map(|s| s.network.as_str());
+                        let landed = if network == Some("sui") {
+                            let need = sale.sale.as_ref().and_then(|s| s.gas_need);
+                            sui_native(&state, &headers, &sale.near_wallet)
+                                .await
+                                .is_some_and(|held| held >= need.unwrap_or(sui_sale_need(None)))
                         } else {
-                            near_sale_room(&state, &sale.near_wallet).await?
+                            let room = if network == Some("near") {
+                                near_ref_room(&state, &sale.near_wallet).await?
+                            } else {
+                                near_sale_room(&state, &sale.near_wallet).await?
+                            };
+                            near_native(&state, &sale.near_wallet).await? >= room
                         };
-                        if near_native(&state, &sale.near_wallet).await? < room {
+                        if !landed {
                             return Ok(Json(current.status.clone()));
                         }
                         become_sale(&mut current, sale);
@@ -7939,6 +8005,7 @@ mod tests {
             amount: 1,
             minimum_sui: 1,
             keep,
+            gas_need: None,
         };
         // 0.2 NEAR of Ref proceeds. A full reserve: nothing kept (it used to keep 0.05 NEAR every time).
         let near = 200_000_000_000_000_000_000_000;
@@ -8033,6 +8100,28 @@ mod tests {
         assert_eq!(gas_cost(20_000_000, 883_652, 0), 0);
         // Nearly there: still 1Click's smallest swap, $0.15.
         assert_eq!(gas_usdc(NEAR_GAS_RESERVE / 50, 5.13), NEAR_GAS_MIN_USDC);
+    }
+    #[test]
+    fn a_sui_coin_sale_without_sui_for_its_swap_buys_it_first() {
+        // Budgets the bridge measured (2026-12-03): a one-pool sale, and the costliest route seen.
+        assert_eq!(sui_sale_need(Some(200_000)), 2_300_000);
+        assert_eq!(sui_sale_need(Some(23_640_000)), 37_460_000);
+        // A wallet too short for the bridge to measure needs more than any sale has.
+        assert_eq!(sui_sale_need(None), 52_000_000);
+        assert!(sui_sale_need(None) > sui_sale_need(Some(23_640_000)));
+        // SUI at $0.635: even that costs less than 1Click's smallest swap, $0.15 (0.23 SUI).
+        assert_eq!(sui_gas_usdc(sui_sale_need(None), 0.635), SUI_GAS_MIN_USDC);
+        // At $5 it's more than the smallest swap, with room for the swap's price.
+        assert_eq!(sui_gas_usdc(sui_sale_need(None), 5.0), 299_000);
+        // Sales stored before gas_need read without it, and wait for the unmeasured amount.
+        let sale: SuiSale = serde_json::from_value(json!({
+            "network":"sui","coin_type":"0x2::x::X","symbol":"X","name":"X","decimals":9,
+            "icon_url":null,"amount":1,"minimum_sui":1,"keep":0
+        }))
+        .unwrap();
+        assert_eq!(sale.gas_need, None);
+        // SUI bought first covers the cash-out's fee: none of the proceeds are kept back.
+        assert_eq!(cashout_after_gas(1_000_000_000, Some(&sale)), 1_000_000_000);
     }
     #[test]
     fn once_its_near_lands_the_intent_becomes_the_sale() {

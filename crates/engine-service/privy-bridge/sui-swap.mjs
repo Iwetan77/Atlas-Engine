@@ -98,6 +98,31 @@ export async function quoteSale(coinType, amount, sender) {
   return route;
 }
 
+// The gas budget this sale's swap will get when it's built to sign (MIST), or null when the wallet
+// hasn't the SUI to pay for it, so its gas has to come first. Built the way buildSaleTransaction builds
+// it, without choosing SUI coins to pay with (an empty payment): the SDK sizes the budget by simulating
+// first, so this is the same number (checked against normal builds of real holdings: 0.0002 to 0.0236
+// SUI, mainnet, 2026-12-03). Nothing is signed or sent. A wallet short of SUI makes the node refuse the
+// simulation; a direct simulation that gets past that under-counts storage (0.0002 for a swap that
+// needs 0.0155), so it isn't used.
+export const SALE_GAS_UNKNOWN_BELOW = 50_000_000n;
+export async function saleGasBudget(router, sender) {
+  const aggregator=new AggregatorClient({signer:sender,client:client(),env:Env.Mainnet});
+  const txb=new Transaction();txb.setSender(sender);
+  await aggregator.fastRouterSwap({router,txb,slippage:SLIPPAGE});
+  txb.setGasPayment([]);
+  try {
+    await txb.build({client:client()});
+  } catch (error) {
+    // Short of SUI (under the most any sale has needed, with room): its gas comes first, whatever it is.
+    if(await suiBalance(sender)<SALE_GAS_UNKNOWN_BELOW)return null;
+    throw error;
+  }
+  const budget=BigInt(txb.getData().gasData.budget??0);
+  if(budget<=0n)throw new Error('Sui gas estimate unavailable');
+  return budget;
+}
+
 export async function prepareSale({intentId,wallet,userId,userJwt,accessToken}) {
   const scope = await salePermission({intentId,wallet,userId,accessToken});
   const held = await coinBalance(wallet.address,scope.coinType);

@@ -2,7 +2,8 @@ import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {Ed25519Keypair} from '@mysten/sui/keypairs/ed25519';
 import {blake2b} from '@noble/hashes/blake2b';
-import {intentMessage, serializedSignature, walletPublicKey, prepareSuiCashout, saleEffects, executionResult, checkRecoveryQuote} from './sui-swap.mjs';
+import {readFileSync} from 'node:fs';
+import {intentMessage, serializedSignature, walletPublicKey, prepareSuiCashout, saleEffects, executionResult, checkRecoveryQuote, SALE_GAS_UNKNOWN_BELOW} from './sui-swap.mjs';
 
 test('a raw ed25519 signature over blake2b(intent || tx) becomes a Sui signature that verifies', async () => {
   const keypair = new Ed25519Keypair();
@@ -176,4 +177,14 @@ test('a sale needs its actual unsigned gas budget; the later cashout still reser
   assert.throws(()=>checkSaleGas('20000000',18221624n));
   assert.throws(()=>checkSaleGas(undefined,18221624n));
   assert.throws(()=>checkSaleGas('0',18221624n));
+});
+
+test('a wallet too short of SUI to measure its sale needs what the engine buys for it first',()=>{
+  // Below this the bridge doesn't measure a sale's gas, and the engine buys SUI_SALE_GAS_UNKNOWN first.
+  const engine=readFileSync(new URL('../src/near_intents.rs',import.meta.url),'utf8');
+  const constant=engine.match(/const SUI_SALE_GAS_UNKNOWN: u128 = ([0-9_]+);/);
+  assert.ok(constant);
+  assert.equal(BigInt(constant[1].replaceAll('_','')),SALE_GAS_UNKNOWN_BELOW);
+  // More than the costliest Cetus sale measured (0.02364 SUI, 2026-12-03).
+  assert.ok(SALE_GAS_UNKNOWN_BELOW>23_640_000n);
 });
