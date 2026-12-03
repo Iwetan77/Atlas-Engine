@@ -7,7 +7,7 @@ import {buildRef,buildNearCashout,finishNearCalls,keepRefWarm,prepareRef,quoteRe
 import {createServer} from 'node:http';
 import {createHash, randomUUID} from 'node:crypto';
 import {PrivyClient} from '@privy-io/node';
-import {buildSale,finishSale,buildSuiTransfer,buildSuiTransferAll,finishSuiTransfer,quoteSwap, buildSuiSwap, finishSuiSwap, rawSignRequest, prepareSuiCashout, quoteSale, prepareSale} from './sui-swap.mjs';
+import {buildSale,finishSale,buildSuiTransfer,buildSuiTransferAll,finishSuiTransfer,quoteSwap, buildSuiSwap, finishSuiSwap, rawSignRequest, prepareSuiCashout, quoteSale, prepareSale, saleGasBudget} from './sui-swap.mjs';
 import {checkSignature, signable, signForEscrow} from './base-authorization.mjs';
 import {agentFor, approveAction, approveTypedData, cancelAction, checkApproval, leverageAction, moveAction,
   orderAction, post as hlPost, signAsAgent, tpslAction} from './hyperliquid.mjs';
@@ -209,7 +209,10 @@ const server = createServer(async (request, response) => {
         if(request.url==='/sui/sale/quote'){
           if(!SUI_COIN_TYPE.test(input.coinType??'')||!POSITIVE_INTEGER.test(String(input.amount??'')))throw new Error('invalid sale');
           const route=await quoteSale(input.coinType,input.amount,wallet.address);
-          send(response,200,{userId,address:wallet.address,amountOut:route.amountOut.toString()});
+          // What the swap will need in SUI for gas (null: more than the wallet has), so a wallet without
+          // it can get it first.
+          const gasBudget=await saleGasBudget(route,wallet.address);
+          send(response,200,{userId,address:wallet.address,amountOut:route.amountOut.toString(),gasBudget:gasBudget?.toString()??null});
         }else if(request.url==='/sui/sale/prepare'){
           const prepared=await prepareSale({intentId:input.intentId,wallet,userId,userJwt,accessToken});
           const built=await buildSale({...prepared,wallet,userId,userJwt});
