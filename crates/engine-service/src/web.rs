@@ -3,7 +3,7 @@
 //! and claims, with no separate web hosting. Only files inside the build are ever read.
 use super::*;
 use axum::{
-    http::Uri,
+    http::{HeaderMap, HeaderValue, Uri},
     response::{IntoResponse, Response},
 };
 use std::path::{Component, PathBuf};
@@ -145,11 +145,17 @@ fn valid_id(id: &str) -> bool {
 }
 
 // GET /_expo/…, /assets/…, /favicon.ico: the build's scripts, fonts and images.
-pub(super) async fn asset(uri: Uri) -> Response {
-    file(uri.path().trim_start_matches('/')).await
+// Built files also answer byte ranges: Safari on iPhone plays a video only from a server that does.
+pub(super) async fn asset(uri: Uri, headers: HeaderMap) -> Response {
+    let range = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
+    file_part(uri.path().trim_start_matches('/'), range).await
 }
 
 async fn file(relative: &str) -> Response {
+    file_part(relative, None).await
+}
+
+async fn file_part(relative: &str, range: Option<&str>) -> Response {
     // Plain names only: no "..", no absolute paths.
     let path = PathBuf::from(relative);
     if relative.is_empty() || !path.components().all(|c| matches!(c, Component::Normal(_))) {
@@ -173,6 +179,8 @@ async fn file(relative: &str) -> Response {
         "otf" => "font/otf",
         "woff" => "font/woff",
         "woff2" => "font/woff2",
+        "mp4" => "video/mp4",
+        "webm" => "video/webm",
         _ => "application/octet-stream",
     };
     // Built files carry a content hash in their names and never change; pages always revalidate.
@@ -181,15 +189,109 @@ async fn file(relative: &str) -> Response {
     } else {
         "no-cache"
     };
-    (
-        [(header::CONTENT_TYPE, kind), (header::CACHE_CONTROL, cache)],
+    let total = body.len();
+    let (status, body, content_range) = match range.map(|spec| byte_range(spec, total)) {
+        Some(Ok(Some((start, end)))) => (
+            StatusCode::PARTIAL_CONTENT,
+            body[start..=end].to_vec(),
+            Some(format!("bytes {start}-{end}/{total}")),
+        ),
+        Some(Err(())) => (
+            StatusCode::RANGE_NOT_SATISFIABLE,
+            Vec::new(),
+            Some(format!("bytes */{total}")),
+        ),
+        // No range, or one this server doesn't split (several ranges): the whole file.
+        _ => (StatusCode::OK, body, None),
+    };
+    let mut response = (
+        status,
+        [
+            (header::CONTENT_TYPE, kind),
+            (header::CACHE_CONTROL, cache),
+            (header::ACCEPT_RANGES, "bytes"),
+        ],
         body,
     )
-        .into_response()
+        .into_response();
+    if let Some(value) = content_range.and_then(|v| HeaderValue::from_str(&v).ok()) {
+        response.headers_mut().insert(header::CONTENT_RANGE, value);
+    }
+    response
+}
+
+// One `bytes=` range of a file `total` bytes long, as inclusive (start, end). Ok(None): not a range this
+// server answers (several ranges, another unit, malformed), so the whole file goes out. Err: past the end.
+fn byte_range(spec: &str, total: usize) -> Result<Option<(usize, usize)>, ()> {
+    let Some(spec) = spec.trim().strip_prefix("bytes=") else {
+        return Ok(None);
+    };
+    if spec.contains(',') {
+        return Ok(None);
+    }
+    let Some((first, last)) = spec.trim().split_once('-') else {
+        return Ok(None);
+    };
+    let (first, last) = (first.trim(), last.trim());
+    let parsed = |text: &str| text.parse::<usize>().ok();
+    let (start, end) = match (first.is_empty(), last.is_empty()) {
+        // bytes=-N: the last N bytes.
+        (true, false) => {
+            let Some(n) = parsed(last) else {
+                return Ok(None);
+            };
+            if n == 0 || total == 0 {
+                return Err(());
+            }
+            (total.saturating_sub(n), total - 1)
+        }
+        // bytes=N-: from N to the end.
+        (false, true) => {
+            let Some(start) = parsed(first) else {
+                return Ok(None);
+            };
+            (start, total.saturating_sub(1))
+        }
+        (false, false) => {
+            let (Some(start), Some(end)) = (parsed(first), parsed(last)) else {
+                return Ok(None);
+            };
+            if end < start {
+                return Ok(None);
+            }
+            (start, end.min(total.saturating_sub(1)))
+        }
+        (true, true) => return Ok(None),
+    };
+    if start >= total {
+        return Err(());
+    }
+    Ok(Some((start, end)))
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn byte_ranges_follow_what_browsers_ask() {
+        use super::byte_range;
+        // Safari's first probe, then its usual chunks.
+        assert_eq!(byte_range("bytes=0-1", 100), Ok(Some((0, 1))));
+        assert_eq!(byte_range("bytes=10-", 100), Ok(Some((10, 99))));
+        assert_eq!(byte_range("bytes=-20", 100), Ok(Some((80, 99))));
+        assert_eq!(byte_range("bytes=-500", 100), Ok(Some((0, 99))));
+        // An end past the file stops at its last byte.
+        assert_eq!(byte_range("bytes=90-500", 100), Ok(Some((90, 99))));
+        // Past the end: 416.
+        assert_eq!(byte_range("bytes=100-", 100), Err(()));
+        assert_eq!(byte_range("bytes=-0", 100), Err(()));
+        // Not answered as a range: the whole file.
+        assert_eq!(byte_range("bytes=0-1,5-9", 100), Ok(None));
+        assert_eq!(byte_range("items=0-1", 100), Ok(None));
+        assert_eq!(byte_range("bytes=abc", 100), Ok(None));
+        assert_eq!(byte_range("bytes=9-3", 100), Ok(None));
+        assert_eq!(byte_range("bytes=-", 100), Ok(None));
+    }
+
     use super::*;
 
     #[test]
