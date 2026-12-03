@@ -161,11 +161,13 @@ impl Fees {
     }
 }
 
-// A failed Daya call: the HTTP status (0 when Daya never answered), its code and message.
+// A failed Daya call: the HTTP status (0 when Daya never answered), its code and message, and Daya's
+// id for the request (what its support asks for).
 struct Failure {
     status: u16,
     code: String,
     message: String,
+    request_id: String,
 }
 impl Failure {
     fn api(self) -> ApiError {
@@ -313,6 +315,7 @@ impl DayaState {
                 status: 503,
                 code: "not_configured".into(),
                 message: "DAYA_API_KEY is not set".into(),
+                request_id: String::new(),
             });
         };
         // Logged by path only: a query can hold a customer's email.
@@ -343,12 +346,14 @@ impl DayaState {
                         .as_str()
                         .unwrap_or("The bank transfer was refused")
                         .into(),
+                    request_id: error["request_id"].as_str().unwrap_or("").into(),
                 }
             }
             Err(error) => Failure {
                 status: 0,
                 code: "network".into(),
                 message: error.without_url().to_string(),
+                request_id: String::new(),
             },
         };
         eprintln!(
@@ -360,6 +365,10 @@ impl DayaState {
                 "route": route_of(&path),
                 "status": failure.status,
                 "code": failure.code.chars().take(64).collect::<String>(),
+                // Daya's own words (e.g. "api key does not grant the required scope") tell a missing
+                // permission from a business-level block.
+                "message": failure.message.chars().take(200).collect::<String>(),
+                "requestId": failure.request_id.chars().take(80).collect::<String>(),
                 "at": now_ms(),
             });
         }
@@ -1775,10 +1784,21 @@ pub(super) fn health() -> Value {
     let set = |var: &str| env::var(var).is_ok_and(|v| !v.trim().is_empty());
     json!({
         "key": set("DAYA_API_KEY"),
+        // The key's last four characters, as Daya's dashboard shows them: which key this engine runs.
+        "keyEnds": env::var("DAYA_API_KEY").ok().map(|k| key_end(&k)),
         "webhookSecret": set("DAYA_WEBHOOK_SECRET"),
         "check": CHECK.lock().map(|c| c.clone()).unwrap_or(Value::Null),
         "lastRefusal": LAST_REFUSAL.lock().map(|c| c.clone()).unwrap_or(Value::Null),
     })
+}
+// The last four characters of a key, never more.
+fn key_end(key: &str) -> String {
+    let key = key.trim();
+    let chars: Vec<char> = key.chars().collect();
+    if chars.len() < 16 {
+        return String::new();
+    }
+    chars[chars.len() - 4..].iter().collect()
 }
 // "/v1/funding-accounts/fa_123" → "/v1/funding-accounts": the route without the ids in it.
 fn route_of(path: &str) -> String {
@@ -2134,11 +2154,25 @@ pub(super) fn format_time(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn health_names_a_key_by_its_last_four_characters_only() {
+        assert_eq!(
+            super::key_end("daya_sk_live_29277f90c0d87380abcd5Fa0"),
+            "5Fa0"
+        );
+        assert_eq!(
+            super::key_end("  daya_sk_live_29277f90c0d87380abcd5Fa0\n"),
+            "5Fa0"
+        );
+        // Too short to be a real key: nothing shown.
+        assert_eq!(super::key_end("short"), "");
+    }
+    #[test]
     fn a_key_without_permission_is_not_called_a_pause() {
         let failure = |code: &str, message: &str| super::Failure {
             status: 403,
             code: code.into(),
             message: message.into(),
+            request_id: String::new(),
         };
         // Live 2026-12-03: POST /v1/funding-accounts → 403 FORBIDDEN.
         let (status, text) =
