@@ -4229,7 +4229,9 @@ async fn kora_transfer_ready(
     }
 }
 
-// Rent for a new USDC account on Solana, which the sender pays and doesn't get back.
+// Rent for a new USDC account on Solana, which the sender pays and doesn't get back. Only the floor's
+// test reads it now.
+#[cfg(test)]
 pub(super) const ACCOUNT_RENT_LAMPORTS: u128 = 2_039_280;
 // The SOL a wallet needs to open someone's USDC account and send to it: the rent, the fee, and the
 // ~0.00089 SOL a wallet must keep after any transaction (2,935,160 lamports, rounded up).

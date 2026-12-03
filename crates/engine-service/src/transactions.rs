@@ -106,6 +106,7 @@ impl Receipt {
         self.stage = stage.into();
         self.error = error;
     }
+    #[cfg(test)]
     pub(super) fn set_error(&mut self, error: Option<String>) {
         self.error = error;
     }
