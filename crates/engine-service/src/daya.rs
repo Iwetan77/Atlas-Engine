@@ -173,6 +173,9 @@ impl Failure {
         if code == "not_configured" {
             return not_ready();
         }
+        // Daya answers a key without the permission a route needs with code FORBIDDEN and the word
+        // in the message ("api key does not grant the required scope"): our key, not a pause.
+        let scope = code.contains("scope") || self.message.to_ascii_lowercase().contains("scope");
         match self.status {
             // Daya pauses an app it hasn't switched on yet (APP_PAUSED).
             _ if code.contains("paused") => (
@@ -181,7 +184,7 @@ impl Failure {
             ),
             0 | 500.. => busy(),
             401 => broken(),
-            403 if code.contains("scope") => broken(),
+            403 if scope => broken(),
             403 => (
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Bank transfers are paused right now. Try again later.".into(),
@@ -2129,6 +2132,22 @@ pub(super) fn format_time(ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_key_without_permission_is_not_called_a_pause() {
+        let failure = |code: &str, message: &str| super::Failure {
+            status: 403,
+            code: code.into(),
+            message: message.into(),
+        };
+        // Live 2026-12-03: POST /v1/funding-accounts → 403 FORBIDDEN.
+        let (status, text) =
+            failure("FORBIDDEN", "api key does not grant the required scope").api();
+        assert_eq!(status, axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        assert!(text.contains("aren't working"), "{text}");
+        let (_, text) = failure("APP_PAUSED", "app is paused").api();
+        assert!(text.contains("paused"), "{text}");
+    }
+
     #[test]
     fn refusals_name_the_route_without_ids() {
         assert_eq!(
