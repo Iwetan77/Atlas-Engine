@@ -40,6 +40,7 @@ impl CommentStore {
                 if let Err(error) = connection.await {
                     eprintln!("comments database connection ended: {error}");
                 }
+                database_lost();
             });
             client
                 .batch_execute(

@@ -58,6 +58,7 @@ impl LinkStore {
                 if let Err(error) = connection.await {
                     eprintln!("cash-link database connection ended: {error}");
                 }
+                database_lost();
             });
             client
                 .batch_execute(

@@ -37,6 +37,7 @@ impl TradeBook {
                 if let Err(error) = connection.await {
                     eprintln!("trades database connection ended: {error}");
                 }
+                database_lost();
             });
             // Units are TEXT: token amounts can outgrow BIGINT.
             client

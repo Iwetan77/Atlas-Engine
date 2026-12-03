@@ -335,6 +335,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(cors) = configured_cors()? {
         app = app.layer(cors);
     }
+    watch_database();
     let listener = tokio::net::TcpListener::bind(bind).await?;
     println!("Atlas balance API listening on {bind}");
     axum::serve(listener, app).await?;
@@ -423,6 +424,37 @@ fn keep_memory_in_check(state: AppState) {
                 m.limit.map_or("?".into(), |l| l.to_string()),
                 kept.join(", ")
             );
+        }
+    });
+}
+
+// Set when any module's database connection ends. tokio_postgres never reconnects, so after even a
+// short Postgres outage every database feature failed until the engine restarted (2026-12-03: a
+// month of "connection closed" after the free database expired).
+static DATABASE_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) fn database_lost() {
+    if !DATABASE_LOST.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        eprintln!("database connection lost; restarting once the database answers again");
+    }
+}
+// While the database is down the engine keeps serving what doesn't need it (the website, prices).
+// Once it answers again, the engine exits and Render starts it fresh, so every part reconnects. It
+// never restarts into a database that's still down, where it couldn't boot.
+fn watch_database() {
+    let Ok(url) = env::var("DATABASE_URL") else {
+        return;
+    };
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            if !DATABASE_LOST.load(std::sync::atomic::Ordering::Relaxed) {
+                continue;
+            }
+            let probe = tokio_postgres::connect(&url, tokio_postgres::NoTls);
+            if let Ok(Ok(_)) = tokio::time::timeout(Duration::from_secs(10), probe).await {
+                eprintln!("database answers again; restarting so every part reconnects");
+                std::process::exit(1);
+            }
         }
     });
 }

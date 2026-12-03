@@ -956,6 +956,7 @@ impl BalanceMemory {
                 if let Err(error) = connection.await {
                     eprintln!("balance memory database connection ended: {error}");
                 }
+                database_lost();
             });
             client
                 .batch_execute(

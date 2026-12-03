@@ -81,6 +81,7 @@ impl EmailState {
                 if let Err(error) = connection.await {
                     eprintln!("emails database connection ended: {error}");
                 }
+                database_lost();
             });
             client
                 .batch_execute(

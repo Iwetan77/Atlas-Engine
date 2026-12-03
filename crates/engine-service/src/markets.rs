@@ -1303,6 +1303,7 @@ impl MarketState {
                 if let Err(error) = connection.await {
                     eprintln!("intents database connection ended: {error}");
                 }
+                database_lost();
             });
             client
                 .batch_execute(

@@ -483,6 +483,7 @@ impl NearState {
                 if let Err(error) = connection.await {
                     eprintln!("near intents database connection ended: {error}");
                 }
+                database_lost();
             });
             client
                 .batch_execute(
