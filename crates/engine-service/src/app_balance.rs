@@ -206,14 +206,12 @@ async fn arc_balance(wallet: &str) -> Result<u128, ApiError> {
         )
     })
 }
-// Home never lists what only pays network fees or can't be sold: Robinhood Chain's ETH (gas, not a coin
-// Atlas sells), a chain's own coin in an amount no bigger than what a sale there needs for itself (what a
-// Max sale leaves, whatever the coin's price), and a coin worth under a cent. What a Max sale leaves is that
-// chain's gas from then on, spent first by the next trade there, like the SOL and ETH gas: it still counts
-// in the total, never as an asset.
+// Home never lists what only pays network fees or can't be sold: a chain's own coin in an amount no
+// bigger than what a sale there needs for itself (what a Max sale leaves, whatever the coin's price), and
+// a coin worth under a cent. What a Max sale leaves is that chain's gas from then on, spent first by the
+// next trade there, like the SOL and ETH gas: never an asset, and not in the total (home_total).
 fn hidden_from_home(h: &Held, unsellable: &near_intents::Unsellable) -> bool {
     let wallet_coin = h.location == "wallet" && h.kind != "cash";
-    let gas = wallet_coin && h.chain == "robinhood" && h.kind == "crypto";
     let too_little = match (h.chain.as_str(), h.symbol.as_str()) {
         ("sui", "SUI") => h.units <= unsellable.sui,
         ("monad", "MON") => h.units <= unsellable.monad,
@@ -222,7 +220,7 @@ fn hidden_from_home(h: &Held, unsellable: &near_intents::Unsellable) -> bool {
         ("near", _) if h.asset_id.ends_with("wrap.near") => h.units <= unsellable.near,
         _ => false,
     };
-    wallet_coin && (gas || too_little || h.value_usdc < 10_000)
+    wallet_coin && (too_little || h.value_usdc < 10_000)
 }
 pub(super) async fn balance(
     State(state): State<AppState>,
@@ -447,7 +445,7 @@ async fn read_portfolio(
     let catalog = markets::catalog(&state.markets).await?;
 
     // Every other source is read at once; one that fails leaves only its own holdings unread.
-    let (cash, perps, predicted, base, (solana, gas_sol), sui, near, monad, hood) = tokio::join!(
+    let (cash, perps, predicted, base, (solana, gas_sol), sui, near, monad) = tokio::join!(
         other_cash(state, &evm),
         perps_margin(state, &evm),
         predictions_held(state, headers, &user.user_id),
@@ -472,9 +470,8 @@ async fn read_portfolio(
         sui_coins(state, headers, user),
         near_coins(state, headers, user),
         monad_coins(state, &user.user_id, &evm),
-        hood_coins(state, &user.user_id, &evm),
     );
-    for found in [cash, perps, predicted, base, solana, sui, near, monad, hood] {
+    for found in [cash, perps, predicted, base, solana, sui, near, monad] {
         read.extend(found.read);
         unsure.extend(found.unsure);
     }
@@ -637,55 +634,6 @@ async fn monad_coins(state: &AppState, owner: &str, evm: &str) -> Found {
             }
         }
         Err(_) => found.unsure.push(Unsure::Coins("monad")),
-    }
-    found
-}
-
-async fn hood_coins(state: &AppState, owner: &str, evm: &str) -> Found {
-    let mut found = Found::default();
-    // Coins bought on Robinhood Chain sit in the user's own EVM wallet there, with its ETH for gas.
-    match state.near.hood_holdings(owner, evm).await {
-        Ok(coins) => {
-            for (asset, units) in coins {
-                let id = format!("near:{}", asset.asset_id);
-                // Its memecoins are memes and its ETH is the gas kept there. USDG is what a trade
-                // Relay refunded there is paid back in: cash the trade is bringing back to Trading
-                // (its last step), not a coin.
-                let refund = asset.contract_address.as_deref().is_some_and(|c| {
-                    c.eq_ignore_ascii_case(engine_execution::relay_link::ROBINHOOD_USDG)
-                });
-                let meme = !refund && asset.contract_address.is_some();
-                match priced_units(&id, asset.price.as_ref(), units, asset.decimals) {
-                    Some(value_usdc) => found.read.push(Held {
-                        asset_id: id,
-                        symbol: asset.symbol.clone(),
-                        name: if refund {
-                            "Refund on Robinhood Chain".into()
-                        } else {
-                            format!("{} on Robinhood", asset.symbol)
-                        },
-                        kind: if refund {
-                            "cash"
-                        } else if meme {
-                            "meme"
-                        } else {
-                            "crypto"
-                        }
-                        .into(),
-                        chain: "robinhood".into(),
-                        location: if refund { "refund" } else { "wallet" }.into(),
-                        icon_url: state.near.icon_for(&asset),
-                        amount: markets::format_units(units, asset.decimals),
-                        units,
-                        decimals: asset.decimals,
-                        value_usdc,
-                        seen_ms: 0,
-                    }),
-                    None => found.unsure.push(Unsure::One("wallet", "robinhood", id)),
-                }
-            }
-        }
-        Err(_) => found.unsure.push(Unsure::Coins("robinhood")),
     }
     found
 }
@@ -1414,7 +1362,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn home_leaves_out_robinhood_gas_and_crumbs_but_not_coins_or_cash() {
+    fn home_leaves_out_gas_and_crumbs_but_not_coins_or_cash() {
         let held =
             |kind: &str, chain: &str, symbol: &str, location: &str, units, value_usdc| Held {
                 asset_id: "a".into(),
@@ -1500,22 +1448,6 @@ mod tests {
         // A real SUI holding stays, even a small one.
         assert!(!hidden(&held(
             "crypto", "sui", "SUI", "wallet", 18_912_000, 18_000
-        )));
-        assert!(hidden(&held(
-            "crypto",
-            "robinhood",
-            "ETH",
-            "wallet",
-            40_000_000_000_000,
-            100_000
-        )));
-        assert!(!hidden(&held(
-            "meme",
-            "robinhood",
-            "GLOAM",
-            "wallet",
-            1,
-            100_000
         )));
         assert!(!hidden(&held("cash", "solana", "USDC", "wallet", 5, 5)));
         assert!(!hidden(&held("crypto", "solana", "JitoSOL", "earn", 5, 5)));

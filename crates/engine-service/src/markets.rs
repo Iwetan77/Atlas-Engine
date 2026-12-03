@@ -2018,21 +2018,7 @@ pub(super) async fn assets(
             Ok((Vec::new(), true))
         }
     };
-    // Robinhood coins found by name beyond 1Click's few (a pasted contract is looked up with the list).
-    let hood_by_name = async {
-        if want_other
-            && raw.len() >= 2
-            && !looks_like_evm_address(raw)
-            && !looks_like_mint(raw)
-            && kind.is_none_or(|k| k == "meme")
-        {
-            near_intents::hood_search(&state, raw, &currency, rate).await
-        } else {
-            Vec::new()
-        }
-    };
-    let (listed, found, base_found, hood_found) =
-        tokio::join!(listed, other_chains, base_by_name, hood_by_name);
+    let (listed, found, base_found) = tokio::join!(listed, other_chains, base_by_name);
     let (mut result, mut search_complete) = listed?;
     if let Some(found) = found {
         search_complete &= found.complete;
@@ -2046,20 +2032,6 @@ pub(super) async fn assets(
             .iter()
             .any(|r| r["assetId"] == row["assetId"] || symbol(r) == symbol(&row))
         {
-            result.push(row);
-        }
-    }
-    // Robinhood Chain's memecoins join Memes and Trending (and a search that matches them), and a
-    // pasted contract finds that coin there whatever chip is selected.
-    if want_listed && (looks_like_evm_address(raw) || kind.is_none_or(|k| k == "meme")) {
-        for row in near_intents::hood_memes(&state, raw, &currency, rate).await {
-            if !result.iter().any(|r| r["assetId"] == row["assetId"]) {
-                result.push(row);
-            }
-        }
-    }
-    for row in hood_found {
-        if !result.iter().any(|r| r["assetId"] == row["assetId"]) {
             result.push(row);
         }
     }
@@ -3347,8 +3319,7 @@ async fn authorization_dead(state: &AppState, cash: &CashMove) -> bool {
     }
 }
 
-// The same for any EIP-3009 authorization Relay was handed (USDC on Base, or USDG on Robinhood
-// Chain): past its deadline in a finalized block of its token's chain, and never used there.
+// The same for any EIP-3009 authorization Relay was handed (USDC on Base): past its deadline in a finalized block of its token's chain, and never used there.
 pub(super) async fn typed_authorization_dead(state: &AppState, typed_data: &Value) -> bool {
     let message = &typed_data["message"];
     let deadline = message["validBefore"]
@@ -3374,7 +3345,7 @@ pub(super) async fn typed_authorization_dead(state: &AppState, typed_data: &Valu
     if now <= deadline {
         return false;
     }
-    // Read on the token's own chain: USDC on Base, or a refund's USDG on Robinhood Chain.
+    // Read on the token's own chain: USDC on Base.
     let domain = &typed_data["domain"];
     let chain = domain["chainId"]
         .as_u64()
@@ -3386,9 +3357,6 @@ pub(super) async fn typed_authorization_dead(state: &AppState, typed_data: &Valu
     let call = |method: &'static str, params: Value| async move {
         match chain {
             Some(8453) | None => base_rpc(&state.markets, method, params).await,
-            Some(engine_execution::relay_link::ROBINHOOD_CHAIN_ID) => {
-                state.near.hood_call(method, params).await
-            }
             Some(_) => Err(unavailable("unknown chain")),
         }
     };

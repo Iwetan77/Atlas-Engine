@@ -521,7 +521,6 @@ fn chain_label(chain: &str) -> Option<&'static str> {
     Some(match chain {
         "solana" => "Solana",
         "base" => "Base",
-        "robinhood" | "hood" => "Robinhood",
         "near" => "NEAR",
         "sui" => "Sui",
         "monad" => "Monad",
