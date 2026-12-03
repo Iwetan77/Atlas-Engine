@@ -23,6 +23,10 @@ static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 // What the last background check of Daya found, for /health (no key, no amounts).
 static CHECK: std::sync::LazyLock<Mutex<Value>> =
     std::sync::LazyLock::new(|| Mutex::new(json!({"ok": null})));
+// The last call Daya refused, for /health: which route (ids dropped), its status and Daya's error
+// code. Never the message, which can quote a customer's details.
+static LAST_REFUSAL: std::sync::LazyLock<Mutex<Value>> =
+    std::sync::LazyLock::new(|| Mutex::new(Value::Null));
 
 #[derive(Clone)]
 pub(super) struct DayaState {
@@ -347,6 +351,14 @@ impl DayaState {
             "daya {path}: {} {} {}",
             failure.status, failure.code, failure.message
         );
+        if let Ok(mut last) = LAST_REFUSAL.lock() {
+            *last = json!({
+                "route": route_of(&path),
+                "status": failure.status,
+                "code": failure.code.chars().take(64).collect::<String>(),
+                "at": now_ms(),
+            });
+        }
         Err(failure)
     }
     async fn get(&self, path: &str, query: &[(&str, &str)]) -> Result<Value, Failure> {
@@ -1761,7 +1773,12 @@ pub(super) fn health() -> Value {
         "key": set("DAYA_API_KEY"),
         "webhookSecret": set("DAYA_WEBHOOK_SECRET"),
         "check": CHECK.lock().map(|c| c.clone()).unwrap_or(Value::Null),
+        "lastRefusal": LAST_REFUSAL.lock().map(|c| c.clone()).unwrap_or(Value::Null),
     })
+}
+// "/v1/funding-accounts/fa_123" → "/v1/funding-accounts": the route without the ids in it.
+fn route_of(path: &str) -> String {
+    path.split('/').take(3).collect::<Vec<_>>().join("/")
 }
 
 // A bank name for matching across lists: "Access Bank Plc" and "ACCESS BANK" both → "access".
@@ -2112,6 +2129,23 @@ pub(super) fn format_time(ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn refusals_name_the_route_without_ids() {
+        assert_eq!(
+            super::route_of("/v1/funding-accounts"),
+            "/v1/funding-accounts"
+        );
+        assert_eq!(
+            super::route_of("/v1/funding-accounts/fa_123"),
+            "/v1/funding-accounts"
+        );
+        assert_eq!(
+            super::route_of("/v1/customers/c_9/tier2-verification"),
+            "/v1/customers"
+        );
+        assert_eq!(super::route_of("/v1/banks/resolve"), "/v1/banks");
+    }
+
     use super::*;
 
     async fn stored_receipt(history: &transactions::HistoryStore) -> Value {
