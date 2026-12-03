@@ -265,6 +265,9 @@ fn bank_network_naira(network: u128, fx: u128) -> u128 {
 #[derive(Deserialize)]
 pub(super) struct HandleBody {
     handle: String,
+    // The name people see when they pay this account or it pays them. Optional: older apps send none.
+    #[serde(default, rename = "displayName")]
+    display_name: Option<String>,
 }
 #[derive(Deserialize)]
 pub(super) struct HandleQuery {
@@ -320,6 +323,22 @@ fn invalid_handle(handle: &str) -> bool {
         || !handle
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+// A person's name as they typed it, tidied: spaces trimmed and runs of spaces made one. None when blank.
+// Up to 60 characters, letters of any language, and no control characters.
+fn display_name(raw: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(raw) = raw else { return Ok(None) };
+    let name = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if name.is_empty() {
+        return Ok(None);
+    }
+    if name.chars().count() > 60
+        || name.chars().any(char::is_control)
+        || !name.chars().any(char::is_alphabetic)
+    {
+        return Err(bad("name must be up to 60 characters"));
+    }
+    Ok(Some(name))
 }
 fn bad(message: &str) -> ApiError {
     (StatusCode::BAD_REQUEST, message.into())
@@ -667,6 +686,7 @@ pub(super) async fn set_handle(
             "handle must be 3–20 lowercase letters, digits, or underscores",
         ));
     }
+    let name = display_name(body.display_name.as_deref())?;
     state.social.require_storage()?;
     let wallet = user.evm_wallet.filter(|w| !w.is_empty()).ok_or((
         StatusCode::CONFLICT,
@@ -687,13 +707,13 @@ pub(super) async fn set_handle(
         let record = HandleRecord {
             user_id: user.user_id.clone(),
             handle: body.handle.clone(),
-            display_name: None,
+            display_name: name.clone(),
             evm_wallet: wallet,
             solana_wallet: user.solana_wallet.clone().filter(|w| !w.is_empty()),
         };
         state.social.register_postgres(&record).await?;
         return Ok(Json(
-            json!({"userId":user.user_id,"handle":body.handle,"displayName":null}),
+            json!({"userId":user.user_id,"handle":body.handle,"displayName":name}),
         ));
     }
     let mut ledger = state.social.ledger.lock().map_err(internal)?;
@@ -711,7 +731,7 @@ pub(super) async fn set_handle(
     let record = HandleRecord {
         user_id: user.user_id.clone(),
         handle: body.handle.clone(),
-        display_name: None,
+        display_name: name.clone(),
         evm_wallet: wallet,
         solana_wallet: user.solana_wallet.clone().filter(|w| !w.is_empty()),
     };
@@ -720,7 +740,7 @@ pub(super) async fn set_handle(
     state.social.save(&next)?;
     *ledger = next;
     Ok(Json(
-        json!({"userId":user.user_id,"handle":body.handle,"displayName":null}),
+        json!({"userId":user.user_id,"handle":body.handle,"displayName":name}),
     ))
 }
 pub(super) async fn resolve_user(
@@ -1263,6 +1283,22 @@ mod tests {
         for invalid in ["ab", "ABC", "a-b", "abc12345678901234567890"] {
             assert!(invalid_handle(invalid));
         }
+    }
+    #[test]
+    fn a_handle_claim_keeps_the_name_tidied() {
+        assert_eq!(display_name(None).unwrap(), None);
+        assert_eq!(display_name(Some("   ")).unwrap(), None);
+        assert_eq!(
+            display_name(Some("  Ada   Obi ")).unwrap().as_deref(),
+            Some("Ada Obi")
+        );
+        assert_eq!(
+            display_name(Some("Chíọmá Ẹ̀bẹ́")).unwrap().as_deref(),
+            Some("Chíọmá Ẹ̀bẹ́")
+        );
+        assert!(display_name(Some(&"a".repeat(61))).is_err());
+        assert!(display_name(Some("Ada\u{0}Obi")).is_err());
+        assert!(display_name(Some("1234")).is_err());
     }
     #[test]
     fn send_amounts_are_exact_decimal() {
