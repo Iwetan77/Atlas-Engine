@@ -244,7 +244,8 @@ pub(super) async fn balance(
     let mut holdings = Vec::with_capacity(portfolio.holdings.len());
     let unsellable = near_intents::unsellable(&state).await;
     // The total is what Home lists: cash and the coins they can sell. Gas and what a Max sale leaves
-    // (that chain's gas from then on) are theirs but not money they can spend, so neither counts.
+    // (that chain's gas from then on) are theirs but not money they can spend, so neither counts, and
+    // savings show only on the Savings screen.
     let total = home_total(&portfolio.holdings, &unsellable)
         .ok_or((StatusCode::BAD_GATEWAY, "portfolio value overflow".into()))?;
     for h in &portfolio.holdings {
@@ -283,11 +284,12 @@ pub(super) async fn balance(
     }))
 }
 
-// The Home total in USDC units: every holding Home lists, and nothing it hides.
+// The Home total in USDC units: every holding Home lists, and nothing it hides. Savings stay out:
+// they have their own balance on the Savings screen (Agba, 2026-12-04).
 fn home_total(holdings: &[Held], unsellable: &near_intents::Unsellable) -> Option<u128> {
     holdings
         .iter()
-        .filter(|h| !hidden_from_home(h, unsellable))
+        .filter(|h| h.location != "earn" && !hidden_from_home(h, unsellable))
         .try_fold(0u128, |sum, h| sum.checked_add(h.value_usdc))
 }
 
@@ -1411,6 +1413,13 @@ mod tests {
             ),
         ];
         assert_eq!(home_total(&agba, &limits), Some(1_562 + 10_720));
+        // Savings have their own balance, never in the total.
+        let saving = [
+            held("cash", "base", "USDC", "wallet", 1_562, 1_562),
+            held("cash", "base", "USDC", "earn", 50_000, 50_000),
+            held("crypto", "solana", "JitoSOL", "earn", 5, 90_000),
+        ];
+        assert_eq!(home_total(&saving, &limits), Some(1_562));
         // What a NEAR Max sale leaves (0.011 NEAR) stays hidden even if NEAR's price makes it worth ₦100.
         assert!(hidden(&held(
             "crypto",
