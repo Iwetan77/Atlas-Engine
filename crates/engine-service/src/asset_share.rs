@@ -146,10 +146,7 @@ fn unavailable(_: impl std::fmt::Display) -> ApiError {
     )
 }
 fn currency_valid(currency: &str) -> bool {
-    matches!(
-        currency,
-        "NGN" | "USD" | "EUR" | "GBP" | "ZAR" | "KES" | "GHS"
-    )
+    crate::DISPLAY_CURRENCIES.contains(&currency)
 }
 fn valid_code(code: &str) -> bool {
     code.len() == 8
@@ -505,16 +502,7 @@ fn grouped_amount(value: &str) -> String {
     out
 }
 fn currency_symbol(currency: &str) -> &str {
-    match currency {
-        "NGN" => "₦",
-        "USD" => "$",
-        "EUR" => "€",
-        "GBP" => "£",
-        "KES" => "KSh ",
-        "GHS" => "GH₵ ",
-        "ZAR" => "R ",
-        _ => currency,
-    }
+    crate::display_symbol(currency)
 }
 // What a chain is called on the card.
 fn chain_label(chain: &str) -> Option<&'static str> {

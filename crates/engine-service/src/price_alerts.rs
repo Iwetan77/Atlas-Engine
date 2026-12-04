@@ -63,10 +63,7 @@ fn target(text: &str) -> Result<f64, ApiError> {
         ))
 }
 fn supported_currency(currency: &str) -> bool {
-    matches!(
-        currency,
-        "USD" | "NGN" | "EUR" | "GBP" | "ZAR" | "KES" | "GHS"
-    )
+    crate::DISPLAY_CURRENCIES.contains(&currency)
 }
 fn threshold_input(input: &Create) -> Result<(f64, String), ApiError> {
     match (&input.target, &input.target_usd) {
