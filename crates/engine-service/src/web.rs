@@ -115,6 +115,7 @@ fn page_file(path: &str) -> Option<&'static str> {
         "/predictions/cash" => Some("predictions/cash.html"),
         "/deposit" => Some("deposit.html"),
         "/add-bank" => Some("add-bank.html"),
+        "/onboarding" => Some("onboarding.html"),
         "/profile" => Some("profile.html"),
         "/payment-pin" => Some("payment-pin.html"),
         "/handle" => Some("handle.html"),
@@ -314,6 +315,7 @@ mod tests {
         assert_eq!(page_file("/send/wallet"), Some("send/wallet.html"));
         assert_eq!(page_file("/send/wallet/"), Some("send/wallet.html"));
         assert_eq!(page_file("/sign-in-email"), Some("sign-in-email.html"));
+        assert_eq!(page_file("/onboarding"), Some("onboarding.html"));
         assert_eq!(
             page_file("/trade/near%3Acoin"),
             Some("trade/[assetId].html")
