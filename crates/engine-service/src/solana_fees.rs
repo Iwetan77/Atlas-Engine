@@ -298,7 +298,7 @@ pub(super) async fn progress(
             Ok(Progress::Ready)
         },
         "REFUNDED" => Ok(Progress::Failed("The network-fee reserve was refunded to your wallet, less the transfer fees. The purchase was not sent.")),
-        "FAILED" => Ok(Progress::Failed("The network-fee reserve could not be completed. Check the transfer in history before trying again; the purchase was not sent.")),
+        "FAILED" => Ok(Progress::Failed("Network fees couldn't be set aside, so nothing was bought.")),
         // Processing, refunding and an unknown outcome remain pending; never collect again.
         _ => Ok(Progress::Pending),
     }
