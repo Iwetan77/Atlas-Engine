@@ -296,6 +296,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             post(near_intents::withdraw_execute),
         )
         .route("/v1/predictions/markets", get(predictions::markets))
+        .route("/v1/predictions/feed", get(predictions::feed))
         .route("/v1/predictions/markets/{id}", get(predictions::market))
         .route(
             "/v1/predictions/markets/{id}/chart",

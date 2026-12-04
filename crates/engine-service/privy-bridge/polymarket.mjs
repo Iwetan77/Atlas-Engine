@@ -1,5 +1,6 @@
 // Pinned Polymarket contracts; every user signature comes from the phone.
 import {createHmac,randomUUID,randomBytes} from 'node:crypto';
+import {rank,region,LOCAL_TAGS} from './prediction-feed.mjs';
 import {encodeAbiParameters,encodeFunctionData,getCreate2Address,keccak256,toHex,concatHex,recoverTypedDataAddress,parseAbi,hashTypedData} from 'viem';
 export const C=Object.freeze({
  cash:'0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB',ctf:'0x4D97DCd97eC945f40cF65F87097ACe5EA0476045',
@@ -94,7 +95,7 @@ export function marketView(m){
  const labels=array(m.outcomes),prices=array(m.outcomePrices),ids=array(m.clobTokenIds);
  if(!/^\d+$/.test(String(m.id))||!/^0x[0-9a-fA-F]{64}$/.test(m.conditionId??'')||labels.length!==2||prices.length!==2||ids.length!==2||ids.some(v=>!/^\d+$/.test(v))||
   prices.some(v=>!Number.isFinite(Number(v))||Number(v)<0||Number(v)>1))return null;
- return {marketId:String(m.id),conditionId:m.conditionId,question:m.question,description:m.description??'',iconUrl:m.icon||m.image||m.events?.[0]?.icon||m.events?.[0]?.image||null,
+ return {marketId:String(m.id),conditionId:m.conditionId,question:m.question,label:m.groupItemTitle||null,description:m.description??'',iconUrl:m.icon||m.image||m.events?.[0]?.icon||m.events?.[0]?.image||null,
   endDate:m.endDate??null,volumeUsd:String(m.volumeNum??m.volume??0),closed:m.closed===true,
   tradeable:m.active===true&&m.closed===false&&m.acceptingOrders===true,
   outcomes:labels.map((label,i)=>({label,tokenId:ids[i],probability:String(prices[i])})),negRisk:m.negRisk===true};
@@ -106,6 +107,34 @@ export async function markets({q='',offset=0}={}){
  for(const m of raw)if(m.conditionId)knownMarkets.set(m.conditionId,String(m.id));
  return {markets:raw.map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable),
   nextOffset:q?null:raw.length===30?offset+30:null};
+}
+// "For you": open events ranked for the user's country (prediction-feed.mjs). Today's busiest events
+// worldwide plus the region's own topics, each event with its tradeable markets: a match's win, draw
+// and win; a price question's most likely answers first. Shared by everyone in a region for a minute.
+const feeds=new Map();
+const sideBet=m=>/^(spread|o\/u)\b|: o\/u |both teams to score/i.test(m.question??'')||['spreads','totals'].includes(m.sportsMarketType);
+export function eventView(e,topic){
+ if(/more markets$/i.test(e.title??''))return null;
+ const all=(e.markets??[]).filter(m=>!sideBet(m)).map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable);
+ if(!all.length)return null;
+ for(const m of all)knownMarkets.set(m.conditionId,m.marketId);
+ const yes=m=>Number(m.outcomes[0]?.probability??0);
+ const markets=all.length<=3?all:[...all].sort((a,b)=>yes(b)-yes(a)).slice(0,6);
+ return {eventId:String(e.id),title:e.title,topic,iconUrl:e.icon||e.image||markets[0].iconUrl,endDate:e.endDate??null,
+  volumeUsd:String(Number(e.volume24hr??0)),marketCount:all.length,markets};
+}
+export async function feed({country=null}={}){
+ const where=region(country),held=feeds.get(where);
+ if(held&&Date.now()-held.at<60000)return held.value;
+ const list=tag=>request('gamma','/events?closed=false&active=true&order=volume24hr&ascending=false&limit='+(tag?'15&tag_slug='+tag:'60'));
+ const [main,...local]=await Promise.allSettled([list(null),...LOCAL_TAGS[where].map(list)]);
+ if(main.status!=='fulfilled')throw main.reason;
+ const byId=new Map();
+ for(const r of [main,...local])if(r.status==='fulfilled')for(const e of r.value??[])if(e?.id&&!byId.has(String(e.id)))byId.set(String(e.id),e);
+ const events=rank([...byId.values()],country).map(({event,topic})=>eventView(event,topic)).filter(Boolean).slice(0,30);
+ const value={region:where,events};
+ feeds.set(where,{at:Date.now(),value});
+ return value;
 }
 export async function market(id){
  if(!/^\d{1,15}$/.test(id??''))throw new Error('Market not found');const raw=await request('gamma','/markets/'+id),view=marketView(raw);
@@ -594,6 +623,7 @@ export async function handle(route,input,{owner,userId,solanaWallet}){
  switch(route){
  case 'chart':return priceHistory(input);
   case 'markets':return markets(input);
+ case 'feed':return feed(input);
  case 'market':return (await market(input.marketId)).view;
  case 'availability':return availability();
  case 'account':return account(owner);

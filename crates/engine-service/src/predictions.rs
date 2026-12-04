@@ -306,6 +306,25 @@ pub(super) async fn markets(
         .await?,
     ))
 }
+#[derive(Deserialize)]
+pub(super) struct FeedQuery {
+    country: Option<String>,
+}
+// GET /v1/predictions/feed?country=NG: open events ranked for that country (see the bridge's
+// prediction-feed.mjs). Anything that isn't a two-letter code ranks for anywhere.
+pub(super) async fn feed(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<FeedQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let country = query
+        .country
+        .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(|c| c.to_ascii_uppercase());
+    Ok(Json(
+        bridge(&state, &headers, "feed", json!({ "country": country })).await?,
+    ))
+}
 pub(super) async fn market(
     State(state): State<AppState>,
     headers: HeaderMap,
