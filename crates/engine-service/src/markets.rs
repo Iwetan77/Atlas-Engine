@@ -1524,7 +1524,10 @@ fn currency_symbol(currency: &str) -> &'static str {
         "KES" => "KSh ",
         "GHS" => "GH₵",
         "ZAR" => "R",
-        _ => "",
+        other => crate::CURRENCY_SYMBOLS
+            .iter()
+            .find(|(code, _)| *code == other)
+            .map_or("", |(_, symbol)| symbol),
     }
 }
 fn group_digits(n: u128) -> String {

@@ -619,8 +619,62 @@ fn cors_origins(configured: &str) -> Result<Vec<HeaderValue>, Box<dyn std::error
     Ok(origins)
 }
 
-// Display currencies Atlas prices in. FX comes from Frankfurter with Coinbase as the fallback.
-pub(crate) const DISPLAY_CURRENCIES: [&str; 7] = ["USD", "NGN", "EUR", "GBP", "ZAR", "KES", "GHS"];
+// Display currencies Atlas prices in, each with the symbol messages show before an amount. FX comes
+// from Frankfurter with Coinbase as the fallback (both quote every one of these).
+pub(crate) const CURRENCY_SYMBOLS: [(&str, &str); 36] = [
+    ("USD", "$"),
+    ("NGN", "₦"),
+    ("EUR", "€"),
+    ("GBP", "£"),
+    ("ZAR", "R "),
+    ("KES", "KSh "),
+    ("GHS", "GH₵ "),
+    ("CAD", "CA$"),
+    ("AUD", "A$"),
+    ("CHF", "CHF "),
+    ("SEK", "SEK "),
+    ("NOK", "NOK "),
+    ("DKK", "DKK "),
+    ("PLN", "zł "),
+    ("TRY", "₺"),
+    ("AED", "AED "),
+    ("SAR", "SAR "),
+    ("INR", "₹"),
+    ("PKR", "Rs "),
+    ("PHP", "₱"),
+    ("IDR", "Rp "),
+    ("JPY", "¥"),
+    ("CNY", "CN¥"),
+    ("SGD", "S$"),
+    ("HKD", "HK$"),
+    ("BRL", "R$"),
+    ("MXN", "MX$"),
+    ("EGP", "E£"),
+    ("MAD", "MAD "),
+    ("XOF", "CFA "),
+    ("XAF", "FCFA "),
+    ("UGX", "USh "),
+    ("TZS", "TSh "),
+    ("RWF", "RF "),
+    ("ZMW", "K "),
+    ("ETB", "Br "),
+];
+pub(crate) const DISPLAY_CURRENCIES: [&str; 36] = {
+    let mut out = [""; 36];
+    let mut i = 0;
+    while i < 36 {
+        out[i] = CURRENCY_SYMBOLS[i].0;
+        i += 1;
+    }
+    out
+};
+// "₦", "KSh "… for a display currency; the code itself for anything else.
+pub(crate) fn display_symbol(currency: &str) -> &str {
+    CURRENCY_SYMBOLS
+        .iter()
+        .find(|(code, _)| *code == currency)
+        .map_or(currency, |(_, symbol)| symbol)
+}
 
 fn usd(base_units: u128) -> String {
     format!("{}.{:06}", base_units / 1_000_000, base_units % 1_000_000)
