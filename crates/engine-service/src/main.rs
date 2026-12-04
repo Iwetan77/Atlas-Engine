@@ -206,6 +206,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/a/{code}/card.png", get(asset_share::card))
         .route("/_expo/{*path}", get(web::asset))
         .route("/assets/{*path}", get(web::asset))
+        // Country flags for the account setup (country-flag-icons, MIT).
+        .route("/flags/{*path}", get(web::asset))
         .route("/favicon.ico", get(web::asset))
         .route("/atlas-icon.png", get(web::asset))
         .route("/atlas-push-sw.js", get(web::asset))
