@@ -170,30 +170,29 @@ struct Short<'a> {
     rate: u128,
 }
 impl Short<'_> {
-    fn next(&self, most: Option<String>) -> String {
-        match (most, self.trading) {
+    // "Not enough" plus one fact: what's in Trading, else the most they can send now.
+    fn error(&self, fees: Option<String>, most: Option<String>) -> ApiError {
+        let after = match (most, self.trading) {
             (_, trading) if trading > 0 => format!(
-                "{} is in your trading balance: move it to spendable to use it here.",
+                " {} is in Trading.",
                 markets::say_money(trading, self.currency, self.rate)
             ),
-            (Some(most), _) => format!("You can send up to {most} now, or add money to send more."),
-            (None, _) => "Add money to continue.".into(),
-        }
-    }
-    fn error(&self, asked: String, fees: String, most: Option<String>) -> ApiError {
+            (Some(most), _) => format!(" You can send up to {most}."),
+            (None, _) => String::new(),
+        };
         (
             StatusCode::CONFLICT,
-            format!(
-                "{asked} plus {fees} in fees is more than the {} you can spend. {}",
-                markets::say_money(self.cash, self.currency, self.rate),
-                self.next(most)
-            ),
+            match fees {
+                Some(fees) => format!("Not enough with fees ({fees}).{after}"),
+                None => format!("Not enough balance.{after}"),
+            },
         )
     }
-    // A bank payout of `ngn` (micros) with Daya's `fee`: the largest that fits, costs re-checked.
-    async fn bank(&self, state: &AppState, evm: &str, to: &str, ngn: u128, fee: u128) -> ApiError {
+    // A bank payout with Daya's `fee`: the largest that fits, costs re-checked.
+    async fn bank(&self, state: &AppState, evm: &str, to: &str, fee: u128) -> ApiError {
         let naira = |units: u128| bank_network_naira(units, self.rate);
-        let fees = markets::say_micros(fee + naira(self.network) + naira(self.gas), "NGN");
+        let fee_ngn = fee + naira(self.network) + naira(self.gas);
+        let fees = (fee_ngn > 0).then(|| markets::say_micros(fee_ngn, "NGN"));
         let mut most = None;
         let mut room = self.cash.saturating_sub(self.network + self.gas);
         // Once more at the smaller amount: its network cost (or gas fill) may differ.
@@ -213,18 +212,12 @@ impl Short<'_> {
                 Err(_) => break,
             }
         }
-        self.error(markets::say_micros(ngn, "NGN"), fees, most)
+        self.error(fees, most)
     }
-    // A friend or a link: `gift` units they get, and `extra` the send carries (a link's claim fee).
-    async fn send(
-        &self,
-        state: &AppState,
-        evm: &str,
-        to: &str,
-        gift: u128,
-        extra: u128,
-    ) -> ApiError {
-        let fees = markets::say_money(extra + self.network + self.gas, self.currency, self.rate);
+    // A friend or a link: `extra` is what the send carries on top (a link's claim fee).
+    async fn send(&self, state: &AppState, evm: &str, to: &str, extra: u128) -> ApiError {
+        let fee_units = extra + self.network + self.gas;
+        let fees = (fee_units > 0).then(|| markets::say_money(fee_units, self.currency, self.rate));
         let mut most = None;
         let mut room = self.cash.saturating_sub(extra + self.network + self.gas);
         for _ in 0..2 {
@@ -240,11 +233,7 @@ impl Short<'_> {
                 Err(_) => break,
             }
         }
-        self.error(
-            markets::say_money(gift, self.currency, self.rate),
-            fees,
-            most,
-        )
+        self.error(fees, most)
     }
 }
 
@@ -898,12 +887,8 @@ pub(super) async fn send_quote(
             rate,
         };
         return Err(match &bank {
-            Some((_, _, fee)) => short.bank(&state, &wallet, fee_to, amount, *fee).await,
-            None => {
-                short
-                    .send(&state, &wallet, fee_to, gift_units, fee_units)
-                    .await
-            }
+            Some((_, _, fee)) => short.bank(&state, &wallet, fee_to, *fee).await,
+            None => short.send(&state, &wallet, fee_to, fee_units).await,
         });
     }
     let quote_id = format!(
@@ -1219,21 +1204,24 @@ mod tests {
             currency: "NGN",
             rate: 1_359_000_000,
         };
-        let (status, text) = short.error("₦150.00".into(), "₦52.13".into(), Some("₦149.00".into()));
+        let (status, text) = short.error(Some("₦52.13".into()), Some("₦149.00".into()));
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(
             text,
-            "₦150.00 plus ₦52.13 in fees is more than the ₦201.67 you can spend. You can send up to ₦149.00 now, or add money to send more."
+            "Not enough with fees (₦52.13). You can send up to ₦149.00."
         );
-        // The app offers Add money on "add money", and Move from trading on "move it to spendable".
-        let (_, none) = short.error("₦150.00".into(), "₦52.13".into(), None);
-        assert!(none.ends_with("Add money to continue."));
+        // The app offers Add money on "Not enough", and Move from trading on "is in Trading".
+        let (_, none) = short.error(Some("₦52.13".into()), None);
+        assert_eq!(none, "Not enough with fees (₦52.13).");
         let in_trading = Short {
             trading: 2_000_000,
             ..short
         };
-        let (_, text) = in_trading.error("₦150.00".into(), "₦52.13".into(), Some("₦149.00".into()));
-        assert!(text.contains("move it to spendable"));
+        let (_, text) = in_trading.error(Some("₦52.13".into()), Some("₦149.00".into()));
+        assert!(text.starts_with("Not enough with fees"));
+        let (_, plain) = short.error(None, None);
+        assert_eq!(plain, "Not enough balance.");
+        assert!(text.ends_with("is in Trading."));
     }
 
     #[test]

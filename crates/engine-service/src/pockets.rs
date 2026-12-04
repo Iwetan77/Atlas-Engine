@@ -232,10 +232,7 @@ pub(super) async fn quote(
                 not_moving()
             })?;
             if moved.amount_in_units > cash {
-                return Err(conflict(format!(
-                    "That's more than you can move with the fee. You have {} spendable; tap Max to move it all.",
-                    markets::say_money(cash, &currency, rate)
-                )));
+                return Err(conflict("Too much with the fee. Tap Max."));
             }
             let land = moved.amount_out_units;
             let fee = moved.amount_in_units.saturating_sub(land);
@@ -255,10 +252,7 @@ pub(super) async fn quote(
                 (typed, markets::fee_room(fee).saturating_add(topup))
             };
             if land.saturating_add(fee) > cash {
-                return Err(conflict(format!(
-                    "That's more than you can move with the fee. You have {} in your trading balance; tap Max to move it all.",
-                    markets::say_money(cash, &currency, rate)
-                )));
+                return Err(conflict("Too much with the fee. Tap Max."));
             }
             (land, fee, None, cash)
         }

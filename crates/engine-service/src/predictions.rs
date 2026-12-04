@@ -1245,7 +1245,7 @@ pub(super) async fn status(
                         let rate = text(&q, "rate").parse().unwrap_or(1_000_000);
                         current["status"]["state"] = json!("failed");
                         current["status"]["error"] = json!(format!(
-                            "Your cash arrived, but it cannot cover the confirmed order. You have {} in Predictions. Request a fresh quote or return the cash; no shares were bought.",
+                            "Not enough for this order ({} in Predictions). Get a new quote or return the cash.",
                             markets::say_money(number(&account,"cashUnits")?,text(&q,"currency"),rate)));
                     }
                 }

@@ -3846,7 +3846,7 @@ fn sell_units(
         .ok_or_else(|| bad("Amount too large"))?
         / price;
     if units == 0 || units > held {
-        return Err(bad("The sell amount exceeds your holding"));
+        return Err(bad("More than you hold"));
     }
     Ok(units)
 }
@@ -3891,7 +3891,7 @@ fn sale_units(
     }
     let units = units_worth(value, price, decimals);
     if units == 0 || units > held {
-        return Err(bad("The sell amount exceeds your holding"));
+        return Err(bad("More than you hold"));
     }
     Ok(units)
 }
