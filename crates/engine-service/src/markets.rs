@@ -1597,12 +1597,9 @@ pub(super) fn check_limits(usdc_units: u128, currency: &str, rate: u128) -> Resu
     }
     Ok(())
 }
-// Short of cash: the balance is one balance, so say so plainly and point to adding money.
+// Short of cash: a few words. The app reads "Not enough" and offers Add money.
 pub(super) fn short_of_cash() -> ApiError {
-    (
-        StatusCode::CONFLICT,
-        "Not enough in your balance for this. Add money to continue.".into(),
-    )
+    (StatusCode::CONFLICT, "Not enough balance.".into())
 }
 // A Base action the wallet can't pay gas for: no ETH, no USDC to spare for a top-up, no Solana cash
 // to hop over with ETH. Atlas never pays gas, so they're asked for a little more.
@@ -1610,52 +1607,49 @@ pub(super) fn short_of_gas(currency: &str, rate: u128) -> ApiError {
     (
         StatusCode::CONFLICT,
         format!(
-            "Not enough in your balance for this. Add about {} or try a smaller amount.",
+            "Not enough to cover fees. Add about {}.",
             say_money(BASE_GAS_REFILL_USDC, currency, rate)
         ),
     )
 }
 // A trade, perps margin or prediction is paid from the trading balance only. The app reads
-// "trading balance" and "Add money" and offers to move money in from Spendable.
+// "Not enough in Trading" and offers to move money in from Spendable.
 pub(super) fn not_enough_trading(cash: u128, currency: &str, rate: u128) -> ApiError {
     (
         StatusCode::CONFLICT,
         format!(
-            "Not enough in your trading balance for this. You have {} to trade. Add money to your trading balance to continue.",
+            "Not enough in Trading. You have {}.",
             say_money(cash, currency, rate)
         ),
     )
 }
 // Sending, cashing out and saving are paid from Spendable only. With money in Trading, the app
-// offers to move it back ("move it to spendable"); otherwise to add money.
+// offers to move it back ("is in Trading"); otherwise to add money.
 pub(super) fn not_enough_spendable(
     cash: u128,
     trading: u128,
     currency: &str,
     rate: u128,
 ) -> ApiError {
-    let next = if trading > 0 {
+    let text = if trading > 0 {
         format!(
-            "{} is in your trading balance: move it to spendable to use it here.",
+            "Not enough in Spendable. {} is in Trading.",
             say_money(trading, currency, rate)
         )
     } else {
-        "Add money to continue.".into()
-    };
-    (
-        StatusCode::CONFLICT,
         format!(
-            "Not enough spendable for this. You have {} to spend. {next}",
+            "Not enough in Spendable. You have {}.",
             say_money(cash, currency, rate)
-        ),
-    )
+        )
+    };
+    (StatusCode::CONFLICT, text)
 }
 // The same, with the cash they do have across every chain.
 pub(super) fn not_enough_cash(cash: u128, currency: &str, rate: u128) -> ApiError {
     (
         StatusCode::CONFLICT,
         format!(
-            "Not enough in your balance for this. You have {} to spend. Add money to continue.",
+            "Not enough balance. You have {}.",
             say_money(cash, currency, rate)
         ),
     )
@@ -3085,7 +3079,8 @@ async fn planned_gas_topup(
 }
 
 // A savings deposit whose SOL fee changed after it was confirmed: nothing is bought from Trading.
-const SAVINGS_FEE_CHANGED: &str = "Your savings deposit stopped because its network fee changed after you confirmed. The money is in your trading balance: move it back to Spendable or try again.";
+const SAVINGS_FEE_CHANGED: &str =
+    "The network fee changed, so this savings deposit stopped. Your money is in Trading.";
 
 // What a SOL top-up costs (USDC units) when a Solana step needs one because the wallet is below the
 // gas floor; 0 when its SOL pays. Priced the way gas_topup_priced buys it, for quotes to show and
@@ -5468,7 +5463,13 @@ pub(super) async fn signed(
         .filter(|r| r.signature.is_some())
     {
         if reserve.finish_by < now() || reserve.next_expires < now() {
-            return expire_fee_submission(&state,&intent_id,&current,"The swap step expired. Your network-fee reserve and unspent tokens are in your wallet; request a fresh quote.").await;
+            return expire_fee_submission(
+                &state,
+                &intent_id,
+                &current,
+                "Quote expired. Nothing was bought; get a new quote.",
+            )
+            .await;
         }
     }
     let mut status = current.status.clone();
@@ -6418,10 +6419,17 @@ async fn next_fee_step(
                 .as_ref()
                 .filter(|t| t.side == "buy")
                 .map_or(0, |t| t.pay_units);
-        let reserve = match solana_fees::prepare(state, &intent.wallet, preview,required).await {
-            Ok(reserve) => reserve,
-            Err(_) => return fail_fee_step(state,id,&intent,"Your cash move is recorded in history, but network fees couldn't be prepared. The purchase wasn't sent; check your balance before requesting a fresh quote.").await,
-        };
+        let reserve =
+            match solana_fees::prepare(state, &intent.wallet, preview, required).await {
+                Ok(reserve) => reserve,
+                Err(_) => return fail_fee_step(
+                    state,
+                    id,
+                    &intent,
+                    "Network fees couldn't be prepared, so nothing was bought. Get a new quote.",
+                )
+                .await,
+            };
         intent.fee_reserve = Some(reserve);
         if !state.markets.replace_plan(id, &current, &intent).await? {
             return Err((
@@ -6438,11 +6446,23 @@ async fn next_fee_step(
         return Ok(Json(json!({"transactions":[solana_fees::step(reserve)]})));
     }
     if reserve.finish_by < now() {
-        return fail_fee_step(state,id,&intent,"The purchase quote expired. Your network-fee reserve and unspent cash are in your wallet; request a fresh quote.").await;
+        return fail_fee_step(
+            state,
+            id,
+            &intent,
+            "Quote expired. Nothing was bought; get a new quote.",
+        )
+        .await;
     }
     if let Some(transaction) = &reserve.next_transaction {
         if reserve.next_expires < now() {
-            return fail_fee_step(state,id,&intent,"The swap step expired without being sent. Your network-fee reserve and unspent cash are in your wallet; request a fresh quote.").await;
+            return fail_fee_step(
+                state,
+                id,
+                &intent,
+                "Quote expired. Nothing was bought; get a new quote.",
+            )
+            .await;
         }
         return Ok(Json(
             json!({"transactions":[{"chain":"solana","transaction":transaction,"submit":"engine"}]}),
@@ -6467,9 +6487,22 @@ async fn next_fee_step(
             .map_err(|_| bad("amount too large"))?,
         taker: Some(intent.wallet.clone()),
     };
-    let (order,own_swap) = match state.markets.jupiter.order_for_wallet(&request,&state.solana_mainnet).await {
+    let (order, own_swap) = match state
+        .markets
+        .jupiter
+        .order_for_wallet(&request, &state.solana_mainnet)
+        .await
+    {
         Ok(order) => order,
-        Err(_) => return fail_fee_step(state,id,&intent,"The purchase couldn't be prepared. Your network-fee reserve and unspent tokens are in your wallet; request a fresh quote.").await,
+        Err(_) => {
+            return fail_fee_step(
+                state,
+                id,
+                &intent,
+                "Couldn't prepare this. Nothing was bought; get a new quote.",
+            )
+            .await
+        }
     };
     let out: u128 = order.out_amount.parse().map_err(unavailable)?;
     if out == 0
@@ -6477,7 +6510,13 @@ async fn next_fee_step(
             .as_ref()
             .is_some_and(|s| s.minimum_out >= plan.get_units.saturating_mul(99) / 100)
     {
-        return fail_fee_step(state,id,&intent,"The price moved beyond your confirmed quote. Your network-fee reserve and unspent tokens are in your wallet; request a fresh quote.").await;
+        return fail_fee_step(
+            state,
+            id,
+            &intent,
+            "The price moved. Nothing was bought; get a new quote.",
+        )
+        .await;
     }
     let transaction = order
         .transaction
@@ -7726,14 +7765,8 @@ mod tests {
             "The smallest amount is $1"
         );
         let short = not_enough_cash(2_500_000, "KES", 129_000_000);
-        assert_eq!(
-            short.1,
-            "Not enough in your balance for this. You have KSh 322.50 to spend. Add money to continue."
-        );
-        assert_eq!(
-            short_of_cash().1,
-            "Not enough in your balance for this. Add money to continue."
-        );
+        assert_eq!(short.1, "Not enough balance. You have KSh 322.50.");
+        assert_eq!(short_of_cash().1, "Not enough balance.");
     }
     #[test]
     fn wrapped_copies_of_a_major_list_once_under_its_real_name() {

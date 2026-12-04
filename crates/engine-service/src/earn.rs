@@ -832,12 +832,12 @@ pub(super) async fn quote(
             StatusCode::CONFLICT,
             if deposit {
                 format!(
-                    "Not enough cash on {} for this. You have {} there.",
+                    "Not enough on {}. You have {}.",
                     if lend_option { "Solana" } else { "Base" },
                     markets::say_money(available, &currency, rate)
                 )
             } else {
-                "That's more than you have in savings".into()
+                "More than your savings".into()
             },
         ));
     }

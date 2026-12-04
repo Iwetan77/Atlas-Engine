@@ -422,11 +422,13 @@ fn cheapest_payout(
     };
     base.filter(keeps_gift)
         .or_else(|| solana.filter(keeps_gift))
-        .ok_or_else(|| conflict(if available {
-            "Claim delivery is too expensive right now. Your gift has not moved. Try again later or ask the sender to take it back."
-        } else {
-            "Couldn't prepare the claim right now. Your gift has not moved. Try again shortly."
-        }))
+        .ok_or_else(|| {
+            conflict(if available {
+                "Claiming costs too much right now. Your gift hasn't moved; try again later."
+            } else {
+                "Couldn't prepare the claim right now. Your gift has not moved. Try again shortly."
+            })
+        })
 }
 
 // The escrow's signature over Relay's payout authorization, made by the bridge from the link's
