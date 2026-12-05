@@ -21,7 +21,7 @@ fn now() -> u64 {
 fn unavailable() -> ApiError {
     (
         StatusCode::BAD_GATEWAY,
-        "Couldn't prepare network fees right now. Nothing has been sent; try again shortly.".into(),
+        "Couldn't prepare network fees. Nothing was sent; try again shortly.".into(),
     )
 }
 #[derive(Clone, Serialize, Deserialize)]
@@ -183,8 +183,7 @@ pub(super) async fn prepare(
     if held < required_cash {
         return Err((
             StatusCode::CONFLICT,
-            "Your balance changed. Refresh the quote; this network-fee step has not been sent."
-                .into(),
+            "Your balance changed. Refresh the quote; nothing was sent.".into(),
         ));
     }
     prepare_with(
@@ -280,7 +279,9 @@ pub(super) async fn progress(
                 .map_err(|_| unavailable())?
                 > reserve.transfer.last_valid_block_height
             {
-                return Ok(Progress::Failed("The network-fee transfer expired without landing. Your cash is still in your wallet."));
+                return Ok(Progress::Failed(
+                    "The fee transfer expired. Your cash is still in your wallet.",
+                ));
             }
             return Ok(Progress::Pending);
         }
@@ -292,13 +293,25 @@ pub(super) async fn progress(
     };
     match status.status.as_str() {
         "SUCCESS" => {
-            if state.solana_mainnet.owner_sol_balance(owner).await.map_err(|_| unavailable())? < FLOOR {
-                return Ok(Progress::Failed("Your network-fee reserve arrived but is no longer available. Your unspent cash is still in your wallet."));
+            if state
+                .solana_mainnet
+                .owner_sol_balance(owner)
+                .await
+                .map_err(|_| unavailable())?
+                < FLOOR
+            {
+                return Ok(Progress::Failed(
+                    "The fee reserve is no longer available. Your cash is still in your wallet.",
+                ));
             }
             Ok(Progress::Ready)
-        },
-        "REFUNDED" => Ok(Progress::Failed("The network-fee reserve was refunded to your wallet, less the transfer fees. The purchase was not sent.")),
-        "FAILED" => Ok(Progress::Failed("Network fees couldn't be set aside, so nothing was bought.")),
+        }
+        "REFUNDED" => Ok(Progress::Failed(
+            "The fee reserve was refunded, less transfer fees. Nothing was bought.",
+        )),
+        "FAILED" => Ok(Progress::Failed(
+            "Network fees couldn't be set aside, so nothing was bought.",
+        )),
         // Processing, refunding and an unknown outcome remain pending; never collect again.
         _ => Ok(Progress::Pending),
     }

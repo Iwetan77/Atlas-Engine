@@ -285,8 +285,8 @@ fn unbranded(text: &str) -> Option<&'static str> {
     Some(match text {
         "Daya fee" => "Fee",
         "Being checked by Daya" => "Being checked",
-        "The money arrived after the account expired, so Daya is reviewing it. Contact support if it isn't sorted within a day." => "The money arrived after the account expired, so it's being reviewed. Contact support if it isn't sorted within a day.",
-        "Daya is checking this payment. It usually clears; contact support if it takes more than a day." => "This payment is being checked. It usually clears; contact support if it takes more than a day.",
+        "The money arrived after the account expired, so Daya is reviewing it. Contact support if it isn't sorted within a day." => "Arrived after the account expired, so it's being reviewed.",
+        "Daya is checking this payment. It usually clears; contact support if it takes more than a day." => "Being checked. It usually clears within a day.",
         "Daya reversed this payment. Contact support." => "This payment was reversed. Contact support.",
         _ => return None,
     })

@@ -426,7 +426,7 @@ fn cheapest_payout(
             conflict(if available {
                 "Claiming costs too much right now. Your gift hasn't moved; try again later."
             } else {
-                "Couldn't prepare the claim right now. Your gift has not moved. Try again shortly."
+                "Couldn't prepare the claim. Your gift is safe; try again shortly."
             })
         })
 }

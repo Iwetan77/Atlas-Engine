@@ -252,8 +252,7 @@ fn setup_required() -> ApiError {
 fn authorization_required() -> ApiError {
     (
         StatusCode::PRECONDITION_REQUIRED,
-        "Enter your payment PIN for this action. If you do not see a PIN prompt, update Atlas."
-            .into(),
+        "Enter your payment PIN. No PIN prompt? Update Atlas.".into(),
     )
 }
 fn valid_pin(pin: &str) -> bool {

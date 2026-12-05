@@ -16,8 +16,7 @@ static NEXT_MOVE_ID: AtomicU64 = AtomicU64::new(1);
 // move money between them, so its money actions get an update message instead of a shortage it
 // couldn't fix (the same way the payment PIN was rolled out).
 pub(super) const CLIENT_HEADER: &str = "x-atlas-balances";
-const UPDATE_FOR_BALANCES: &str =
-    "Update Atlas to keep trading and sending: your balance now has Spendable and Trading.";
+const UPDATE_FOR_BALANCES: &str = "Update Atlas to keep trading and sending.";
 
 // Whether a quote request pays from Spendable or Trading: buying, sending, opening a position,
 // saving and withdrawing to a wallet. Selling, prediction sales and claims, and taking savings out
