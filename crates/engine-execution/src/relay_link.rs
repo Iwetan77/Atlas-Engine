@@ -19,6 +19,8 @@ pub const ARC_USDC: &str = "0x3600000000000000000000000000000000000000";
 const DEPOSITORY: &str = "0x4cd00e387622c35bddb9b4c962c136462338bc31";
 const SOLANA_CHAIN_ID: u64 = 792703809;
 pub const MONAD_CHAIN_ID: u64 = 143;
+pub const CELO_CHAIN_ID: u64 = 42220;
+pub const CELO_USDC: &str = "0xcebA9300f2b948710d2653dD7B07f33A8B32118C";
 // `depositNative(address depositor, bytes32 id)` on the depository.
 const DEPOSIT_NATIVE: &str = "0x49290c1c";
 // Hyperliquid's chain id on Relay, and its USDC (8 decimals there; 6 on Base and Solana).
@@ -78,6 +80,15 @@ fn arc_dest(wallet: &str) -> Dest<'_> {
     Dest {
         chain: ARC_CHAIN_ID,
         currency: ARC_USDC,
+        recipient: wallet,
+        scale: 1,
+    }
+}
+
+fn celo_dest(wallet: &str) -> Dest<'_> {
+    Dest {
+        chain: CELO_CHAIN_ID,
+        currency: CELO_USDC,
         recipient: wallet,
         scale: 1,
     }
@@ -292,6 +303,18 @@ impl RelayClient {
 
     pub async fn base_to_arc(&self, evm: &str, out: u128) -> Result<GaslessMove, RelayError> {
         self.gasless_move(evm, arc_dest(evm), Exact::Out(out)).await
+    }
+
+    /// Pays exactly `out` USDC to a Celo wallet from Base cash. The user signs one authorization;
+    /// Relay's solver pays every network fee from what it's handed, so nobody needs CELO.
+    pub async fn base_to_celo(
+        &self,
+        evm: &str,
+        recipient: &str,
+        out: u128,
+    ) -> Result<GaslessMove, RelayError> {
+        self.gasless_move(evm, celo_dest(recipient), Exact::Out(out))
+            .await
     }
 
     pub async fn arc_to_base(&self, evm: &str, out: u128) -> Result<ArcMove, RelayError> {
@@ -1180,6 +1203,32 @@ mod tests {
             serde_json::from_str(include_str!("fixtures/relay-base-arc.json")).unwrap();
         let evm = body["details"]["recipient"].as_str().unwrap();
         assert!(parse_gasless_move(&body, evm, arc_dest(evm), Exact::Out(1_000_000)).is_ok());
+    }
+
+    #[test]
+    fn base_cash_lands_in_a_celo_wallet_from_the_captured_quote() {
+        // Captured from Relay's live API on 2026-12-05: exactly 1 USDC to land on Celo.
+        let body: Value =
+            serde_json::from_str(include_str!("fixtures/relay-base-celo.json")).unwrap();
+        let to = body["details"]["recipient"].as_str().unwrap();
+        let from = "0xEe8646AF9e1DDA672716389aB64a7bD0Fd202ba7";
+        let quote = parse_gasless_move(&body, from, celo_dest(to), Exact::Out(1_000_000)).unwrap();
+        assert_eq!(quote.amount_out_units, 1_000_000);
+        assert!(quote.amount_in_units > 1_000_000 && quote.amount_in_units < 1_100_000);
+        // The same quote is refused for anyone else, or for Base instead of Celo.
+        let other = "0x3333333333333333333333333333333333333333";
+        assert!(parse_gasless_move(&body, from, celo_dest(other), Exact::Out(1_000_000)).is_err());
+        assert!(parse_gasless_move(&body, from, base_dest(to), Exact::Out(1_000_000)).is_err());
+    }
+
+    #[tokio::test]
+    #[ignore = "live Relay read-only quote; no funds moved"]
+    async fn live_celo_payout_quote() {
+        let client = RelayClient::new(None).unwrap();
+        let evm = "0xEe8646AF9e1DDA672716389aB64a7bD0Fd202ba7";
+        let to = "0x2222222222222222222222222222222222222222";
+        let quote = client.base_to_celo(evm, to, 1_000_000).await.unwrap();
+        println!("LIVE DRY Base -> Celo: {} units in", quote.amount_in_units);
     }
 
     #[tokio::test]
