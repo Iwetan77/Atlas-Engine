@@ -8,6 +8,7 @@ pub mod hyperliquid;
 pub mod layerswap;
 pub mod relay_link;
 pub mod solana;
+pub mod stellar;
 pub mod swaps;
 pub mod yield_positions {}
 pub mod near_intents;
