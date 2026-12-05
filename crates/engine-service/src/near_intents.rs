@@ -1541,6 +1541,20 @@ const DEPOSIT_NETWORKS: &[DepositOption] = &[
         featured: false,
     },
     DepositOption {
+        id: STELLAR_USDC_ID,
+        label: "USDC on Stellar",
+        network: "Stellar",
+        asset: "USDC",
+        asset_id:
+            "nep245:v2_1.omni.hot.tg:1100_111bzQBB65GxAPAVoxqmMcgYo5oS3txhqs1Uh1cgahKQUeTUq1TJu",
+        dollar: true,
+        asset_icon: "https://cdn.layerswap.io/layerswap/currencies/usdc.png",
+        chain_icon: Some(
+            "https://coin-images.coingecko.com/coins/images/100/large/Stellar_symbol_black_RGB.png",
+        ),
+        featured: false,
+    },
+    DepositOption {
         id: "near-usdc",
         label: "USDC on NEAR",
         network: "NEAR",
@@ -1820,10 +1834,13 @@ pub(super) async fn deposit_quote(
     // What lands is what was typed: a first look at what this many coins would bring, then the
     // fees and route cost go on top of what to send. A failed first look leaves the amount as typed.
     let typed_units = units;
+    // Stellar deposits share one address; the memo says whose it is.
+    let deposit_mode = (origin.blockchain == "stellar").then_some("MEMO");
     let units = if req.receive {
         let units_text = units.to_string();
         let look = QuoteRequest {
             dry: true,
+            deposit_mode,
             ..QuoteRequest::flex_deposit(
                 asset_id,
                 BASE_USDC_1CLICK,
@@ -1841,14 +1858,17 @@ pub(super) async fn deposit_quote(
         units
     };
     let amount = units.to_string();
-    let request = QuoteRequest::flex_deposit(
-        asset_id,
-        BASE_USDC_1CLICK,
-        &amount,
-        &wallet,
-        &refund_to,
-        &deadline,
-    );
+    let request = QuoteRequest {
+        deposit_mode,
+        ..QuoteRequest::flex_deposit(
+            asset_id,
+            BASE_USDC_1CLICK,
+            &amount,
+            &wallet,
+            &refund_to,
+            &deadline,
+        )
+    };
     let q = match state.near.client.quote(&request).await {
         Ok(q) => q,
         Err(engine_execution::near_intents::Error::Venue(_, text)) => {
@@ -2153,8 +2173,14 @@ const WITHDRAW_FIRST: &[DepositOption] = &[
         featured: true,
     },
 ];
+// Stellar USDC comes in only for now: exchanges on Stellar need a memo on what they're sent, and a
+// withdrawal can't carry one yet.
+const STELLAR_USDC_ID: &str = "stellar-usdc";
 fn withdraw_options() -> impl Iterator<Item = &'static DepositOption> {
-    WITHDRAW_FIRST.iter().chain(DEPOSIT_NETWORKS.iter())
+    WITHDRAW_FIRST
+        .iter()
+        .chain(DEPOSIT_NETWORKS.iter())
+        .filter(|o| o.id != STELLAR_USDC_ID)
 }
 
 // The 1Click app fee is added to the deposit needed for an exact payout, never taken from the
@@ -8190,6 +8216,28 @@ mod tests {
             super::relay_origin("celo-usdc").is_some() && super::relay_origin("arc-usdc").is_some()
         );
         assert!(super::withdraw_options().all(|o| o.id != "arc-usdc"));
+        // Stellar USDC comes in (with a memo) but doesn't go out yet.
+        assert!(super::DEPOSIT_NETWORKS
+            .iter()
+            .any(|o| o.id == super::STELLAR_USDC_ID && o.dollar));
+        assert!(super::withdraw_options().all(|o| o.id != super::STELLAR_USDC_ID));
+        let request = engine_execution::near_intents::QuoteRequest {
+            deposit_mode: Some("MEMO"),
+            ..engine_execution::near_intents::QuoteRequest::flex_deposit(
+                "a", "b", "1", "r", "n", "d",
+            )
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap()["depositMode"],
+            "MEMO"
+        );
+        let plain = engine_execution::near_intents::QuoteRequest::flex_deposit(
+            "a", "b", "1", "r", "n", "d",
+        );
+        assert!(serde_json::to_value(&plain)
+            .unwrap()
+            .get("depositMode")
+            .is_none());
     }
 
     #[test]
