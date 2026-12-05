@@ -317,6 +317,64 @@ impl RelayClient {
             .await
     }
 
+    /// An address on `origin_chain`: USDC sent there lands as USDC in `recipient`'s Base wallet,
+    /// with nothing to sign. Each deposit is priced for what actually arrives; one too small for
+    /// the fees goes back to whoever sent it. The address keeps working for later deposits, to the
+    /// same wallet.
+    pub async fn deposit_address(
+        &self,
+        origin_chain: u64,
+        origin_usdc: &str,
+        recipient: &str,
+        amount_in: u128,
+    ) -> Result<DepositAddress, RelayError> {
+        let url = self
+            .base
+            .join("quote/v2")
+            .map_err(|_| RelayError::InvalidResponse("URL"))?;
+        let response = self
+            .with_key(self.http.post(url))
+            .json(&json!({
+                "user":NATIVE,"recipient":recipient,"refundTo":NATIVE,
+                "originChainId":origin_chain,"destinationChainId":BASE_CHAIN_ID,
+                "originCurrency":origin_usdc.to_ascii_lowercase(),
+                "destinationCurrency":BASE_USDC.to_ascii_lowercase(),
+                "amount":amount_in.to_string(),"tradeType":"EXACT_INPUT",
+                "useDepositAddress":true
+            }))
+            .send()
+            .await?;
+        let body = checked(response).await?;
+        parse_deposit_address(&body, origin_chain, origin_usdc, recipient, amount_in)
+    }
+
+    /// The requests made by deposits to `address`, newest first (needs the API key).
+    pub async fn deposit_requests(&self, address: &str) -> Result<Value, RelayError> {
+        if self.api_key.is_none() {
+            return Err(RelayError::InvalidResponse(
+                "no API key for request lookups",
+            ));
+        }
+        let mut url = self
+            .base
+            .join("requests/v3")
+            .map_err(|_| RelayError::InvalidResponse("URL"))?;
+        url.query_pairs_mut()
+            .append_pair("depositAddress", address)
+            .append_pair("limit", "5");
+        checked(self.with_key(self.http.get(url)).send().await?).await
+    }
+
+    /// Where a request stands, as Relay reports it.
+    pub async fn request_status(&self, request_id: &str) -> Result<Value, RelayError> {
+        let mut url = self
+            .base
+            .join("intents/status/v3")
+            .map_err(|_| RelayError::InvalidResponse("URL"))?;
+        url.query_pairs_mut().append_pair("requestId", request_id);
+        checked(self.with_key(self.http.get(url)).send().await?).await
+    }
+
     pub async fn arc_to_base(&self, evm: &str, out: u128) -> Result<ArcMove, RelayError> {
         self.arc_move(evm, base_dest(evm), out).await
     }
@@ -581,6 +639,68 @@ fn lands_at(details: &Value, dest: Dest<'_>) -> bool {
         } else {
             recipient.eq_ignore_ascii_case(dest.recipient)
         }
+}
+
+#[derive(Clone, Debug)]
+pub struct DepositAddress {
+    pub address: String,
+    pub request_id: String,
+    pub amount_in: u128,
+    pub amount_out: u128,
+    pub minimum_out: u128,
+    pub seconds: u64,
+}
+
+fn parse_deposit_address(
+    body: &Value,
+    origin_chain: u64,
+    origin_usdc: &str,
+    recipient: &str,
+    amount_in: u128,
+) -> Result<DepositAddress, RelayError> {
+    let invalid = RelayError::InvalidResponse;
+    let details = &body["details"];
+    let (money_in, money_out) = (&details["currencyIn"], &details["currencyOut"]);
+    if text(&money_in["currency"]["chainId"]) != origin_chain.to_string()
+        || text(&money_in["currency"]["address"]) != origin_usdc.to_ascii_lowercase()
+        || !lands_at(details, base_dest(recipient))
+    {
+        return Err(invalid("not USDC to this recipient's Base wallet"));
+    }
+    if units(&money_in["amount"]) != Some(amount_in) {
+        return Err(invalid("amount in differs from the request"));
+    }
+    let amount_out = units(&money_out["amount"]).ok_or(invalid("amount out"))?;
+    let minimum_out = units(&money_out["minimumAmount"]).ok_or(invalid("minimum out"))?;
+    // A deposit costs cents; anything past 2% + $0.50 is a quote to refuse.
+    if amount_out + amount_in / 50 + 500_000 < amount_in || minimum_out > amount_out {
+        return Err(invalid("costs too much"));
+    }
+    let step = body["steps"]
+        .as_array()
+        .and_then(|steps| steps.iter().find(|s| s["id"] == "deposit"))
+        .ok_or(invalid("deposit step"))?;
+    // A string in quote v2, an object in v3.
+    let address = step["depositAddress"]
+        .as_str()
+        .or_else(|| step["depositAddress"]["address"].as_str())
+        .filter(|a| {
+            a.len() == 42 && a.starts_with("0x") && a[2..].bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .ok_or(invalid("deposit address"))?;
+    let request_id = step["requestId"]
+        .as_str()
+        .or_else(|| body["requestId"].as_str())
+        .filter(|id| id.starts_with("0x") && id.len() == 66)
+        .ok_or(invalid("request id"))?;
+    Ok(DepositAddress {
+        address: address.into(),
+        request_id: request_id.into(),
+        amount_in,
+        amount_out,
+        minimum_out,
+        seconds: details["timeEstimate"].as_u64().unwrap_or(30),
+    })
 }
 
 fn parse_gasless_move(
@@ -1203,6 +1323,31 @@ mod tests {
             serde_json::from_str(include_str!("fixtures/relay-base-arc.json")).unwrap();
         let evm = body["details"]["recipient"].as_str().unwrap();
         assert!(parse_gasless_move(&body, evm, arc_dest(evm), Exact::Out(1_000_000)).is_ok());
+    }
+
+    #[test]
+    fn celo_and_arc_deposits_land_in_the_users_base_wallet() {
+        // Captured from Relay's live API on 2026-12-05: 10 USDC sent to a deposit address.
+        for (name, chain, usdc) in [
+            ("celo", CELO_CHAIN_ID, CELO_USDC),
+            ("arc", ARC_CHAIN_ID, ARC_USDC),
+        ] {
+            let body: Value = serde_json::from_str(match name {
+                "celo" => include_str!("fixtures/relay-celo-deposit.json"),
+                _ => include_str!("fixtures/relay-arc-deposit.json"),
+            })
+            .unwrap();
+            let to = "0xEe8646AF9e1DDA672716389aB64a7bD0Fd202ba7";
+            let quote = parse_deposit_address(&body, chain, usdc, to, 10_000_000).unwrap();
+            assert!(quote.address.starts_with("0x") && quote.address.len() == 42);
+            assert_eq!(quote.request_id.len(), 66);
+            assert!(quote.amount_out > 9_900_000 && quote.minimum_out <= quote.amount_out);
+            // Refused when it would pay someone else, came from another chain, or for another amount.
+            let other = "0x3333333333333333333333333333333333333333";
+            assert!(parse_deposit_address(&body, chain, usdc, other, 10_000_000).is_err());
+            assert!(parse_deposit_address(&body, BASE_CHAIN_ID, usdc, to, 10_000_000).is_err());
+            assert!(parse_deposit_address(&body, chain, usdc, to, 5_000_000).is_err());
+        }
     }
 
     #[test]
