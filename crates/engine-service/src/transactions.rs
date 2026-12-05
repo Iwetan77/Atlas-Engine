@@ -395,6 +395,20 @@ impl HistoryStore {
         }
         Ok(())
     }
+    // What a deposit's receipt remembers beside its address (a memo, or the Relay request).
+    pub(super) async fn deposit_memo(
+        &self,
+        owner: &str,
+        address: &str,
+    ) -> Result<Option<String>, ApiError> {
+        Ok(self
+            .owned(owner)
+            .await?
+            .into_iter()
+            .find(|r| r.deposit_address.as_deref() == Some(address))
+            .and_then(|r| r.deposit_memo))
+    }
+
     pub(super) async fn observe_deposit(
         &self,
         owner: &str,
@@ -797,7 +811,7 @@ fn refresh(state: &AppState, headers: &HeaderMap, owner: &str, rows: &[Receipt],
             tokio::spawn(async move {
                 if let Ok(Ok(status)) = tokio::time::timeout(
                     Duration::from_secs(8),
-                    state.near.history_deposit_status(&address, memo.as_deref()),
+                    near_intents::deposit_state(&state, &address, memo.as_deref()),
                 )
                 .await
                 {

@@ -1680,11 +1680,49 @@ const DEPOSIT_WINDOW_SECS: u64 = 2 * 60 * 60;
 // Deposits from other networks land as USDC on Solana, where Atlas never needs to pay gas.
 const SOLANA_USDC_1CLICK: &str = "nep141:sol-5ce3bf3a31af18be40ba30f721101b4341690186.omft.near";
 
+// USDC from Celo and Arc comes in through Relay deposit addresses, not 1Click: sent there, it
+// lands as USDC in Spendable with nothing to sign. The address keeps working for later deposits.
+const RELAY_DEPOSITS: &[DepositOption] = &[
+    DepositOption {
+        id: "celo-usdc",
+        label: "USDC on Celo",
+        network: "Celo",
+        asset: "USDC",
+        asset_id: "",
+        dollar: true,
+        asset_icon: "https://cdn.layerswap.io/layerswap/currencies/usdc.png",
+        chain_icon: Some("https://cdn.layerswap.io/layerswap/networks/celo_mainnet.png"),
+        featured: true,
+    },
+    DepositOption {
+        id: "arc-usdc",
+        label: "USDC on Arc",
+        network: "Arc",
+        asset: "USDC",
+        asset_id: "",
+        dollar: true,
+        asset_icon: "https://cdn.layerswap.io/layerswap/currencies/usdc.png",
+        chain_icon: None,
+        featured: true,
+    },
+];
+fn relay_origin(id: &str) -> Option<(u64, &'static str)> {
+    use engine_execution::relay_link::{ARC_CHAIN_ID, ARC_USDC, CELO_CHAIN_ID, CELO_USDC};
+    match id {
+        "celo-usdc" => Some((CELO_CHAIN_ID, CELO_USDC)),
+        "arc-usdc" => Some((ARC_CHAIN_ID, ARC_USDC)),
+        _ => None,
+    }
+}
+const RELAY_MEMO: &str = "relay:";
+
 pub(super) async fn deposit_networks() -> Json<Value> {
-    Json(json!({"networks": DEPOSIT_NETWORKS.iter().map(|o| {
+    Json(
+        json!({"networks": DEPOSIT_NETWORKS.iter().chain(RELAY_DEPOSITS.iter()).map(|o| {
         json!({"id":o.id,"label":o.label,"network":o.network,"asset":o.asset,
             "assetIcon":o.asset_icon,"chainIcon":o.chain_icon,"featured":o.featured})
-    }).collect::<Vec<_>>()}))
+    }).collect::<Vec<_>>()}),
+    )
 }
 
 #[derive(Deserialize)]
@@ -1725,6 +1763,9 @@ pub(super) async fn deposit_quote(
     Json(req): Json<DepositRequest>,
 ) -> Result<Json<Value>, ApiError> {
     let user = app_balance::verified_wallets(&state, &headers).await?;
+    if let Some(option) = RELAY_DEPOSITS.iter().find(|o| o.id == req.network_id) {
+        return relay_deposit_quote(&state, &user, option, req).await;
+    }
     let option = DEPOSIT_NETWORKS
         .iter()
         .find(|o| o.id == req.network_id)
@@ -1859,6 +1900,143 @@ pub(super) async fn deposit_quote(
     })))
 }
 
+async fn relay_deposit_quote(
+    state: &AppState,
+    user: &app_balance::VerifiedWallets,
+    option: &DepositOption,
+    req: DepositRequest,
+) -> Result<Json<Value>, ApiError> {
+    let (chain, usdc) = relay_origin(option.id).ok_or_else(|| bad("unknown deposit network"))?;
+    let wallet = user
+        .evm_wallet
+        .clone()
+        .filter(|w| is_evm(w))
+        .ok_or_else(|| conflict("Your wallet is still being set up. Try again in a moment."))?;
+    let currency = req.amount.currency.clone();
+    markets::checked_currency(&currency)?;
+    let rate = app_balance::fx_rate(&currency).await?;
+    let usd = markets::parse_micros(&req.amount.amount)?
+        .checked_mul(1_000_000)
+        .ok_or_else(|| bad("amount too large"))?
+        / rate;
+    markets::check_limits(usd, &currency, rate)?;
+    let unavailable = || {
+        venue(format!(
+            "Deposits from {} aren't available right now",
+            option.network
+        ))
+    };
+    let mut quote = state
+        .relay_link
+        .deposit_address(chain, usdc, &wallet, usd)
+        .await
+        .map_err(|error| {
+            eprintln!("{} deposit: Relay didn't quote ({error})", option.network);
+            unavailable()
+        })?;
+    // What lands is what was typed: the fees go on top of what to send.
+    if req.receive && quote.amount_out < usd {
+        let send = units_for(usd, quote.amount_out, usd);
+        quote = state
+            .relay_link
+            .deposit_address(chain, usdc, &wallet, send)
+            .await
+            .map_err(|_| unavailable())?;
+    }
+    state
+        .history
+        .put(&transactions::Receipt::deposit(
+            &user.user_id,
+            &quote.address,
+            Some(format!("{RELAY_MEMO}{}", quote.request_id)),
+            option.asset,
+            quote.amount_out,
+        ))
+        .await?;
+    Ok(Json(json!({
+        "address": quote.address,
+        "memo": Value::Null,
+        "network": option.network,
+        "label": option.label,
+        "asset": option.asset,
+        "sendAmount": markets::format_units(quote.amount_in, 6),
+        "sendValue": money(quote.amount_in, &currency, rate),
+        "minAmount": markets::format_units(quote.amount_in.min(1_000_000), 6),
+        "receive": money(quote.amount_out, &currency, rate),
+        "timeEstimateSec": quote.seconds.max(5),
+        "expiresAtUnixMs": now() + DEPOSIT_WINDOW_SECS * 1000,
+    })))
+}
+
+// A deposit's state in 1Click's words, whichever service carries it: Relay for addresses whose
+// receipt remembers a Relay request, 1Click for the rest.
+pub(super) async fn deposit_state(
+    state: &AppState,
+    address: &str,
+    memo: Option<&str>,
+) -> Result<engine_execution::near_intents::Status, ApiError> {
+    let Some(request_id) = memo.and_then(|m| m.strip_prefix(RELAY_MEMO)) else {
+        return state.near.client.status(address, memo).await.map_err(venue);
+    };
+    // Each deposit to the address is its own request; the newest says where things stand. Without
+    // the API key, the request from the quote.
+    let latest = match state.relay_link.deposit_requests(address).await {
+        Ok(body) => body["requests"].as_array().and_then(|r| r.first()).cloned(),
+        Err(_) => state.relay_link.request_status(request_id).await.ok(),
+    };
+    Ok(relay_deposit_status(latest.as_ref()))
+}
+
+fn relay_deposit_status(request: Option<&Value>) -> engine_execution::near_intents::Status {
+    use engine_execution::near_intents::{ChainTx, Status, SwapDetails};
+    let Some(r) = request else {
+        return Status {
+            status: "PENDING_DEPOSIT".into(),
+            swap_details: None,
+        };
+    };
+    let status = match r["status"].as_str().unwrap_or_default() {
+        "success" => "SUCCESS",
+        "refund" | "refunded" => "REFUNDED",
+        "failure" => "FAILED",
+        "waiting" | "" => "PENDING_DEPOSIT",
+        _ => "PROCESSING",
+    };
+    // Transactions as Relay lists them (requests/v3: data.inTxs/outTxs; status: inTxHashes/txHashes).
+    let explorer = |chain: u64, hash: &str| match chain {
+        42220 => Some(format!("https://celoscan.io/tx/{hash}")),
+        8453 => Some(format!("https://basescan.org/tx/{hash}")),
+        _ => None,
+    };
+    let hashes = |txs: &Value, hashes: &Value| -> Vec<ChainTx> {
+        let full = txs.as_array().into_iter().flatten().filter_map(|t| {
+            let hash = t["hash"].as_str()?;
+            Some(ChainTx {
+                hash: hash.into(),
+                explorer_url: explorer(t["chainId"].as_u64().unwrap_or(0), hash),
+            })
+        });
+        let bare = hashes.as_array().into_iter().flatten().filter_map(|h| {
+            Some(ChainTx {
+                hash: h.as_str()?.into(),
+                explorer_url: None,
+            })
+        });
+        full.chain(bare)
+            .filter(|t| t.hash.starts_with("0x") && t.hash.len() == 66)
+            .collect()
+    };
+    Status {
+        status: status.into(),
+        swap_details: Some(SwapDetails {
+            origin_chain_tx_hashes: hashes(&r["data"]["inTxs"], &r["inTxHashes"]),
+            near_tx_hashes: Vec::new(),
+            destination_chain_tx_hashes: hashes(&r["data"]["outTxs"], &r["txHashes"]),
+            amount_out: None,
+        }),
+    }
+}
+
 #[derive(Deserialize)]
 pub(super) struct DepositStatusQuery {
     address: String,
@@ -1875,12 +2053,17 @@ pub(super) async fn deposit_status(
     if q.address.is_empty() || q.address.len() > 128 {
         return Err(bad("invalid deposit address"));
     }
-    let status = state
-        .near
-        .client
-        .status(&q.address, q.memo.as_deref())
-        .await
-        .map_err(venue)?;
+    // The app doesn't hold a Relay deposit's request; its receipt does.
+    let memo = match q.memo.clone() {
+        Some(memo) => Some(memo),
+        None => {
+            state
+                .history
+                .deposit_memo(&user.user_id, &q.address)
+                .await?
+        }
+    };
+    let status = deposit_state(&state, &q.address, memo.as_deref()).await?;
     state
         .history
         .observe_deposit(&user.user_id, &q.address, &status)
@@ -7977,6 +8160,39 @@ mod tests {
     }
 
     #[test]
+    fn relay_deposits_read_in_one_click_words() {
+        let waiting = super::relay_deposit_status(None);
+        assert_eq!(waiting.status, "PENDING_DEPOSIT");
+        let h = |c: char| format!("0x{}", c.to_string().repeat(64));
+        let done = serde_json::json!({"status":"success","data":{
+            "inTxs":[{"hash":h('a'),"chainId":42220}],"outTxs":[{"hash":h('b'),"chainId":8453}]}});
+        let s = super::relay_deposit_status(Some(&done));
+        assert_eq!(s.status, "SUCCESS");
+        let d = s.swap_details.unwrap();
+        assert_eq!(
+            d.origin_chain_tx_hashes[0].explorer_url.as_deref(),
+            Some(format!("https://celoscan.io/tx/{}", h('a')).as_str())
+        );
+        assert_eq!(d.destination_chain_tx_hashes[0].hash, h('b'));
+        for (relay, ours) in [
+            ("refund", "REFUNDED"),
+            ("failure", "FAILED"),
+            ("pending", "PROCESSING"),
+            ("waiting", "PENDING_DEPOSIT"),
+        ] {
+            assert_eq!(
+                super::relay_deposit_status(Some(&serde_json::json!({"status":relay}))).status,
+                ours
+            );
+        }
+        // Celo and Arc are deposit networks, but not 1Click withdrawal ones.
+        assert!(
+            super::relay_origin("celo-usdc").is_some() && super::relay_origin("arc-usdc").is_some()
+        );
+        assert!(super::withdraw_options().all(|o| o.id != "arc-usdc"));
+    }
+
+    #[test]
     fn every_withdrawal_coin_is_listed_once_and_carries_atlas_fee() {
         let ids: Vec<_> = super::withdraw_options().map(|o| o.id).collect();
         let unique: std::collections::HashSet<_> = ids.iter().collect();
@@ -8680,16 +8896,6 @@ pub(super) async fn history_rows(state: &AppState, owner: &str) -> Result<Vec<Va
             Ok(value)
         })
         .collect()
-}
-
-impl NearState {
-    pub(super) async fn history_deposit_status(
-        &self,
-        address: &str,
-        memo: Option<&str>,
-    ) -> Result<engine_execution::near_intents::Status, ApiError> {
-        self.client.status(address, memo).await.map_err(venue)
-    }
 }
 
 pub(super) async fn asset_detail(
