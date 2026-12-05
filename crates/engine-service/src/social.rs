@@ -964,11 +964,10 @@ pub(super) async fn send_quote(
         }
     };
     markets::check_limits(gift_units, &req.amount.currency, rate)?;
-    // A link also carries the few cents that pay out its claim, so the friend gets it all.
-    let fee_units = if link.is_some() {
-        cashlinks::CLAIM_FEE_UNITS
-    } else {
-        0
+    // A link also carries what paying out its claim costs, so the friend gets it all.
+    let fee_units = match &link {
+        Some((escrow, _)) => cashlinks::claim_fee(&state, &wallet, escrow, gift_units).await,
+        None => 0,
     };
     let usdc_units = gift_units + fee_units;
     // Paid from Spendable only. Short there, the error says what Trading holds, so the app can offer
@@ -1203,7 +1202,7 @@ async fn execute_send_inner(
     if let Some((_, note, gift)) = &quote.link {
         summary[1] =
             json!({"label":"They get","value":markets::say_money(*gift,&quote.currency,rate)});
-        charged += cashlinks::CLAIM_FEE_UNITS;
+        charged += quote.usdc_units.saturating_sub(*gift);
         if let Some(note) = note {
             summary.push(json!({"label":"Note","value":note}));
         }

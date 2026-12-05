@@ -1,6 +1,7 @@
 //! Atlas Links: money anyone can claim with a link. The sender's phone makes the link's secret (an
 //! EVM key) and only its address reaches the engine, until someone claims. The sender's plan funds
-//! that escrow with USDC on Base, plus a few cents so Relay's fee doesn't come out of the gift.
+//! that escrow with USDC on Base, plus Relay's fee for paying it out (priced live, with room), so the
+//! fee doesn't come out of the gift.
 //! Whoever opens the link and signs in claims it: the bridge, given the secret they hold, signs one
 //! authorization paying the escrow out through Relay to their cheapest supported cash wallet,
 //! without reducing the promised gift principal. The sender
@@ -11,10 +12,36 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub(super) const LINK_DAYS: u64 = 30;
-// Funded on top of the gift for claim delivery. It is a spending cap, not permission
-// to deduct from the principal: expensive first-time Solana account setup must use the
-// cheaper Base payout or fail before signing. Any unused reserve goes to the recipient.
+// The most a link carries on top of the gift for claim delivery. It is a spending cap, not
+// permission to deduct from the principal: expensive first-time Solana account setup must use
+// the cheaper Base payout or fail before signing. Any unused reserve goes to the recipient.
 pub(super) const CLAIM_FEE_UNITS: u128 = 60_000;
+// The least a link carries: a cent.
+const CLAIM_FEE_FLOOR_UNITS: u128 = 10_000;
+// What a link carries on top of the gift to pay out its claim: Relay's live fee for the same Base
+// payout, with half as much again for that fee moving while the link is open. Between a cent and
+// the cap; the cap when Relay can't price it now.
+pub(super) async fn claim_fee(state: &AppState, sender: &str, escrow: &str, gift: u128) -> u128 {
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        state.relay_link.base_to_base(sender, escrow, gift),
+    )
+    .await
+    {
+        Ok(Ok(quote)) => claim_reserve(quote.amount_in_units.saturating_sub(gift)),
+        _ => CLAIM_FEE_UNITS,
+    }
+}
+
+fn claim_reserve(relay_fee: u128) -> u128 {
+    if relay_fee == 0 {
+        return CLAIM_FEE_UNITS;
+    }
+    relay_fee
+        .saturating_add(relay_fee.div_ceil(2))
+        .clamp(CLAIM_FEE_FLOOR_UNITS, CLAIM_FEE_UNITS)
+}
+
 // A claim that was cut off halfway (the engine restarted) can be tried again after this.
 const CLAIM_STALE_MS: u64 = 10 * 60 * 1000;
 
@@ -611,6 +638,16 @@ mod tests {
         assert_eq!(chosen.request_id, "base");
         // A sender reclaim is allowed even if only part of the original gift arrived.
         assert!(cheapest_payout(0, 40_000, Some(payout(40_000, 15_000, "recover")), None).is_ok());
+    }
+
+    #[test]
+    fn the_claim_reserve_follows_relay_within_bounds() {
+        // Relay's usual ≈2.4 cents carries ≈3.6; never under a cent or over the cap.
+        assert_eq!(claim_reserve(23_738), 35_607);
+        assert_eq!(claim_reserve(2_000), CLAIM_FEE_FLOOR_UNITS);
+        assert_eq!(claim_reserve(90_000), CLAIM_FEE_UNITS);
+        // A quote with no fee in it is not a price: carry the cap.
+        assert_eq!(claim_reserve(0), CLAIM_FEE_UNITS);
     }
 
     #[test]
