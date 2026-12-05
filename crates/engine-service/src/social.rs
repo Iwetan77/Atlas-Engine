@@ -26,6 +26,17 @@ struct Ledger {
     // Profile photos by user id, as small data URLs.
     #[serde(default)]
     avatars: HashMap<String, String>,
+    // Atlas Friends each user has sent to or starred, by owner (without a database).
+    #[serde(default)]
+    friends: HashMap<String, Vec<FriendContact>>,
+}
+// Someone a user has sent to or starred, by their user id so a handle change keeps them.
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct FriendContact {
+    user_id: String,
+    favorite: bool,
+    last_used_at_unix_ms: u64,
 }
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,6 +69,8 @@ struct SendQuote {
     network_units: u128,
     // USDC an empty gas tank is filled with first, once (it stays the user's, as ETH).
     gas_units: u128,
+    // The Atlas Friend being paid (their user id), kept as a recent once the send is confirmed.
+    friend: Option<String>,
 }
 // Sends, bank cash-outs and Atlas Links are paid from Spendable (USDC in the Base wallet) only.
 // What one costs beyond its amount: (network fee, one-time gas top-up). With ETH in the wallet the
@@ -423,6 +436,13 @@ impl SocialState {
                 user_id TEXT PRIMARY KEY,
                 image TEXT NOT NULL,
                 updated_at BIGINT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS atlas_friend_contacts (
+                owner TEXT NOT NULL,
+                friend TEXT NOT NULL,
+                favorite BOOLEAN NOT NULL DEFAULT false,
+                last_used BIGINT NOT NULL DEFAULT 0,
+                PRIMARY KEY (owner, friend)
             )",
                 )
                 .await?;
@@ -566,6 +586,94 @@ impl SocialState {
             }
             Err(error) => Err(internal(error)),
         }
+    }
+    // Remembers a friend: `used` marks a send to them now; `favorite` stars or unstars them.
+    async fn keep_friend(
+        &self,
+        owner: &str,
+        friend: &str,
+        used: bool,
+        favorite: Option<bool>,
+    ) -> Result<(), ApiError> {
+        let at = if used { now() as i64 } else { 0 };
+        if let Some(pg) = &self.postgres {
+            pg.execute(
+                "INSERT INTO atlas_friend_contacts (owner, friend, favorite, last_used) VALUES ($1, $2, $3, $4)
+                ON CONFLICT (owner, friend) DO UPDATE SET
+                    favorite = COALESCE($5, atlas_friend_contacts.favorite),
+                    last_used = GREATEST(atlas_friend_contacts.last_used, $4)",
+                &[&owner, &friend, &favorite.unwrap_or(false), &at, &favorite],
+            )
+            .await
+            .map_err(internal)?;
+            return Ok(());
+        }
+        let mut ledger = self.ledger.lock().map_err(internal)?;
+        let list = ledger.friends.entry(owner.to_owned()).or_default();
+        let index = match list.iter().position(|c| c.user_id == friend) {
+            Some(index) => index,
+            None => {
+                list.push(FriendContact {
+                    user_id: friend.to_owned(),
+                    ..Default::default()
+                });
+                list.len() - 1
+            }
+        };
+        if used {
+            list[index].last_used_at_unix_ms = now();
+        }
+        if let Some(favorite) = favorite {
+            list[index].favorite = favorite;
+        }
+        if self.path.is_some() {
+            let copy = ledger.clone();
+            drop(ledger);
+            self.save(&copy)?;
+        }
+        Ok(())
+    }
+    // The user's Atlas Friends: starred ones and the 30 most recently paid, newest first, each with their
+    // current handle, name and photo.
+    pub(super) async fn friends(&self, owner: &str) -> Result<Vec<Value>, ApiError> {
+        let mut list: Vec<FriendContact> = if let Some(pg) = &self.postgres {
+            pg.query(
+                "SELECT friend, favorite, last_used FROM atlas_friend_contacts WHERE owner=$1",
+                &[&owner],
+            )
+            .await
+            .map_err(internal)?
+            .iter()
+            .map(|row| FriendContact {
+                user_id: row.get(0),
+                favorite: row.get(1),
+                last_used_at_unix_ms: row.get::<_, i64>(2).max(0) as u64,
+            })
+            .collect()
+        } else {
+            self.ledger
+                .lock()
+                .map_err(internal)?
+                .friends
+                .get(owner)
+                .cloned()
+                .unwrap_or_default()
+        };
+        list.retain(|c| c.favorite || c.last_used_at_unix_ms > 0);
+        list.sort_by(|a, b| b.last_used_at_unix_ms.cmp(&a.last_used_at_unix_ms));
+        list.truncate(30);
+        let mut out = Vec::new();
+        for c in list {
+            let Some(record) = self.find_user(&c.user_id).await? else {
+                continue;
+            };
+            out.push(json!({
+                "handle": record.handle, "displayName": record.display_name,
+                "avatar": self.avatar(&c.user_id).await?,
+                "favorite": c.favorite, "lastUsedAtUnixMs": c.last_used_at_unix_ms,
+            }));
+        }
+        Ok(out)
     }
     fn save(&self, ledger: &Ledger) -> Result<(), ApiError> {
         let path = self
@@ -790,6 +898,7 @@ pub(super) async fn send_quote(
     ))?;
     let mut link: Option<(String, Option<String>)> = None;
     let mut bank: Option<daya::Payout> = None;
+    let mut friend: Option<String> = None;
     let (recipient, label) = match req.destination {
         Destination::Atlas { handle } => {
             let record = state
@@ -801,6 +910,7 @@ pub(super) async fn send_quote(
             if record.user_id == user.user_id {
                 return Err(bad("cannot send to yourself"));
             }
+            friend = Some(record.user_id.clone());
             (record.evm_wallet.clone(), format!("@{}", record.handle))
         }
         // Paid to Daya's one-time address, opened when the user confirms.
@@ -915,6 +1025,7 @@ pub(super) async fn send_quote(
                 .map(|(payout, _, fee)| (payout.clone(), amount, *fee)),
             network_units,
             gas_units,
+            friend,
         },
     );
     // One fee: the bank payout charge and any network cost together. A first send's gas top-up is
@@ -1179,6 +1290,49 @@ fn all_in_rate(naira: u128, usdc: u128) -> String {
 }
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn friends_remember_sends_and_stars_newest_first() {
+        let social = SocialState {
+            path: None,
+            postgres: None,
+            ledger: Arc::new(Mutex::new(Ledger::default())),
+            quotes: Arc::new(Mutex::new(HashMap::new())),
+        };
+        for (id, handle) in [("u1", "ada"), ("u2", "tunde"), ("u3", "zee")] {
+            social.ledger.lock().unwrap().handles.insert(
+                handle.into(),
+                HandleRecord {
+                    user_id: id.into(),
+                    handle: handle.into(),
+                    display_name: None,
+                    evm_wallet: "0x0".into(),
+                    solana_wallet: None,
+                },
+            );
+        }
+        social.keep_friend("me", "u1", true, None).await.unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        social.keep_friend("me", "u2", true, None).await.unwrap();
+        social
+            .keep_friend("me", "u3", false, Some(true))
+            .await
+            .unwrap();
+        // Unstarring someone never paid drops them; starring keeps a paid one's recency.
+        social
+            .keep_friend("me", "u1", false, Some(true))
+            .await
+            .unwrap();
+        let list = social.friends("me").await.unwrap();
+        let handles: Vec<_> = list.iter().map(|f| f["handle"].as_str().unwrap()).collect();
+        assert_eq!(handles, ["tunde", "ada", "zee"]);
+        assert_eq!(list[1]["favorite"], true);
+        social
+            .keep_friend("me", "u3", false, Some(false))
+            .await
+            .unwrap();
+        assert_eq!(social.friends("me").await.unwrap().len(), 2);
+        assert!(social.friends("someone else").await.unwrap().is_empty());
+    }
     #[test]
     fn a_send_never_spends_more_on_relay_than_the_fee_reviewed() {
         // Relay's same-chain fee was about 2.34 cents on 12 Oct.
@@ -1340,5 +1494,59 @@ pub(super) async fn execute_send(
     }
     receipt.title = transactions::title(&receipt.kind, &receipt.symbol);
     state.history.put(&receipt).await?;
+    // A confirmed send makes them a recent friend. Remembering is a nicety: it never fails the send.
+    if let Some(friend) = &quote.friend {
+        if let Err(error) = state.social.keep_friend(&owner, friend, true, None).await {
+            eprintln!("could not remember a recent friend: {}", error.1);
+        }
+    }
     Ok(plan)
+}
+
+// GET /v1/friends → { friends }: starred and recently paid Atlas Friends.
+pub(super) async fn friends(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let owner = app_balance::verified_wallets(&state, &headers)
+        .await?
+        .user_id;
+    Ok(Json(
+        json!({ "friends": state.social.friends(&owner).await? }),
+    ))
+}
+#[derive(Deserialize)]
+pub(super) struct FriendStar {
+    handle: String,
+    favorite: bool,
+}
+// POST /v1/friends { handle, favorite } → { friends }: stars or unstars an Atlas Friend.
+pub(super) async fn star_friend(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<FriendStar>,
+) -> Result<Json<Value>, ApiError> {
+    let owner = app_balance::verified_wallets(&state, &headers)
+        .await?
+        .user_id;
+    let handle = body
+        .handle
+        .trim()
+        .trim_start_matches('@')
+        .to_ascii_lowercase();
+    let record = state
+        .social
+        .find_handle(&handle)
+        .await?
+        .ok_or((StatusCode::NOT_FOUND, "unknown handle".into()))?;
+    if record.user_id == owner {
+        return Err(bad("You can't star yourself."));
+    }
+    state
+        .social
+        .keep_friend(&owner, &record.user_id, false, Some(body.favorite))
+        .await?;
+    Ok(Json(
+        json!({ "friends": state.social.friends(&owner).await? }),
+    ))
 }

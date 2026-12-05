@@ -244,6 +244,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/me/handle", post(social::set_handle))
         .route("/v1/me/avatar", post(social::set_avatar))
         .route("/v1/users/resolve", get(social::resolve_user))
+        .route(
+            "/v1/friends",
+            get(social::friends).post(social::star_friend),
+        )
         .route("/v1/offramp/banks", get(social::banks))
         .route("/v1/offramp/resolve", post(social::resolve_bank))
         .route("/v1/offramp/guess", post(daya::guess))
