@@ -177,18 +177,24 @@ async fn spend_plan(
 struct Short<'a> {
     cash: u128,
     trading: u128,
+    // Cash on Arc, which moves into Spendable over CCTP.
+    arc: u128,
     network: u128,
     gas: u128,
     currency: &'a str,
     rate: u128,
 }
 impl Short<'_> {
-    // "Not enough" plus one fact: what's in Trading, else the most they can send now.
+    // "Not enough" plus one fact: what's in Trading or on Arc, else the most they can send now.
     fn error(&self, fees: Option<String>, most: Option<String>) -> ApiError {
         let after = match (most, self.trading) {
             (_, trading) if trading > 0 => format!(
                 " {} is in Trading.",
                 markets::say_money(trading, self.currency, self.rate)
+            ),
+            _ if self.arc > 0 => format!(
+                " {} is on Arc.",
+                markets::say_money(self.arc, self.currency, self.rate)
             ),
             (Some(most), _) => format!(" You can send up to {most}."),
             (None, _) => String::new(),
@@ -987,9 +993,11 @@ pub(super) async fn send_quote(
             Some(owner) => markets::solana_cash(&state, owner).await,
             None => 0,
         };
+        let arc = app_balance::arc_cash(&wallet).await.unwrap_or(0);
         let short = Short {
             cash: base_cash,
             trading,
+            arc,
             network: network_units,
             gas: gas_units,
             currency: &req.amount.currency,
@@ -1352,6 +1360,7 @@ mod tests {
         let short = Short {
             cash: 148_400,
             trading: 0,
+            arc: 0,
             network: 31_000,
             gas: 0,
             currency: "NGN",
@@ -1375,6 +1384,13 @@ mod tests {
         let (_, plain) = short.error(None, None);
         assert_eq!(plain, "Not enough balance.");
         assert!(text.ends_with("is in Trading."));
+        // Cash on Arc is named when Trading is empty: the app offers Move from Arc.
+        let on_arc = Short {
+            arc: 1_000_000,
+            ..short
+        };
+        let (_, text) = on_arc.error(None, Some("₦149.00".into()));
+        assert_eq!(text, "Not enough balance. ₦1,359.00 is on Arc.");
     }
 
     #[test]

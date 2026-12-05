@@ -71,6 +71,8 @@ const ROUNDING_UNITS: u128 = 10_000;
 enum Direction {
     ToTrading,
     ToSpendable,
+    // Cash on Arc into Spendable, over CCTP.
+    FromArc,
 }
 
 impl Direction {
@@ -78,6 +80,7 @@ impl Direction {
         match text {
             "to_trading" => Some(Self::ToTrading),
             "to_spendable" => Some(Self::ToSpendable),
+            "from_arc" => Some(Self::FromArc),
             _ => None,
         }
     }
@@ -85,12 +88,20 @@ impl Direction {
         match self {
             Self::ToTrading => "to_trading",
             Self::ToSpendable => "to_spendable",
+            Self::FromArc => "from_arc",
         }
     }
     fn labels(self) -> (&'static str, &'static str) {
         match self {
             Self::ToTrading => ("Spendable balance", "Trading balance"),
             Self::ToSpendable => ("Trading balance", "Spendable balance"),
+            Self::FromArc => ("Cash on Arc", "Spendable balance"),
+        }
+    }
+    fn eta(self) -> &'static str {
+        match self {
+            Self::FromArc => "Under a minute",
+            _ => "A few seconds",
         }
     }
 }
@@ -108,6 +119,8 @@ struct MoveQuote {
     fee: u128,
     // Spendable → Trading: the exact gasless move they reviewed.
     gasless: Option<engine_execution::relay_link::GaslessMove>,
+    // Arc → Spendable: Circle's part of `fee`, burned on top (the rest is Arc gas).
+    cctp_fee: u128,
     expires: u64,
     plan: Option<Value>,
     preparation: Arc<tokio::sync::Mutex<()>>,
@@ -195,7 +208,7 @@ pub(super) async fn quote(
 ) -> Result<Json<Value>, ApiError> {
     let user = app_balance::verified_wallets(&state, &headers).await?;
     let direction = Direction::parse(&req.direction)
-        .ok_or_else(|| bad("direction must be to_trading or to_spendable"))?;
+        .ok_or_else(|| bad("direction must be to_trading, to_spendable or from_arc"))?;
     let (evm, solana) = wallets(&user)?;
     let currency = req.amount.currency.clone();
     markets::checked_currency(&currency)?;
@@ -204,6 +217,7 @@ pub(super) async fn quote(
         .checked_mul(1_000_000)
         .ok_or_else(|| bad("amount too large"))?
         / rate;
+    let mut cctp_fee = 0;
     let (land, fee, gasless, available) = match direction {
         Direction::ToTrading => {
             let cash = state
@@ -255,6 +269,29 @@ pub(super) async fn quote(
             }
             (land, fee, None, cash)
         }
+        Direction::FromArc => {
+            let cash = app_balance::arc_cash(&evm).await?;
+            if cash == 0 {
+                return Err(conflict("There's no cash on Arc."));
+            }
+            let want = if req.all {
+                cash
+            } else {
+                markets::check_limits(typed, &currency, rate)?;
+                typed
+            };
+            let (circle, gas) = markets::arc_move_cost(want).await?;
+            let land = if req.all {
+                cash.saturating_sub(circle + gas + ROUNDING_UNITS)
+            } else {
+                want
+            };
+            if land.saturating_add(circle + gas) > cash {
+                return Err(conflict("Too much with the fee. Tap Max."));
+            }
+            cctp_fee = circle;
+            (land, circle + gas, None, cash)
+        }
     };
     if land == 0 {
         return Err(conflict("That's too small to move."));
@@ -279,6 +316,7 @@ pub(super) async fn quote(
             land,
             fee,
             gasless,
+            cctp_fee,
             expires,
             plan: None,
             preparation: Arc::new(tokio::sync::Mutex::new(())),
@@ -289,7 +327,7 @@ pub(super) async fn quote(
         "quoteId":quote_id,"direction":direction.name(),"from":from,"to":to,
         "receive":money(land,&currency,rate),"fee":money(fee,&currency,rate),
         "send":money(land + fee,&currency,rate),"available":money(available,&currency,rate),
-        "eta":"A few seconds","expiresAtUnixMs":expires
+        "eta":direction.eta(),"expiresAtUnixMs":expires
     })))
 }
 
@@ -356,6 +394,17 @@ pub(super) async fn execute(
             )
             .await?
         }
+        Direction::FromArc => {
+            let (intent_id, steps) = markets::plan_arc_move(
+                &state,
+                user.user_id.clone(),
+                quote.evm.clone(),
+                quote.land,
+                quote.cctp_fee,
+            )
+            .await?;
+            (intent_id, steps, quote.fee)
+        }
     };
     let (from, to) = quote.direction.labels();
     let summary = vec![
@@ -364,7 +413,7 @@ pub(super) async fn execute(
         json!({"label":"Into","value":to}),
         json!({"label":"Arrives","value":markets::say_money(quote.land, currency, rate)}),
         json!({"label":"Fee","value":markets::say_money(fee, currency, rate)}),
-        json!({"label":"Time","value":"A few seconds"}),
+        json!({"label":"Time","value":quote.direction.eta()}),
     ];
     let plan = json!({"intentId":intent_id,"kind":"move","summary":summary,
         "transactions":transactions,"expiresAtUnixMs":now() + 120_000});
@@ -424,7 +473,11 @@ mod tests {
 
     #[test]
     fn directions_round_trip_and_name_both_balances() {
-        for d in [Direction::ToTrading, Direction::ToSpendable] {
+        for d in [
+            Direction::ToTrading,
+            Direction::ToSpendable,
+            Direction::FromArc,
+        ] {
             assert_eq!(Direction::parse(d.name()), Some(d));
         }
         assert_eq!(Direction::parse("to_someone_else"), None);

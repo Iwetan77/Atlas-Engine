@@ -1421,6 +1421,17 @@ impl MarketState {
         txs: Vec<(String, String)>,
         topup: bool,
     ) -> Result<String, ApiError> {
+        self.register_txs(owner, wallet, "base", txs, topup).await
+    }
+    // EVM transactions the user's own wallet sends on `chain`, checked against these when reported.
+    async fn register_txs(
+        &self,
+        owner: String,
+        wallet: String,
+        chain: &str,
+        txs: Vec<(String, String)>,
+        topup: bool,
+    ) -> Result<String, ApiError> {
         let intent_id = id("intent");
         let status = IntentStatus {
             intent_id: intent_id.clone(),
@@ -1434,7 +1445,7 @@ impl MarketState {
             &StoredIntent {
                 owner,
                 wallet,
-                chain: "base".into(),
+                chain: chain.into(),
                 expected: txs
                     .into_iter()
                     .map(|(to, data)| (to.to_ascii_lowercase(), data.to_ascii_lowercase()))
@@ -3436,6 +3447,161 @@ pub(super) async fn plan_relay_move(
         )
         .await?;
     Ok((intent_id, vec![step]))
+}
+
+// Arc cash moving to Base over CCTP. The user's Arc wallet signs an exact approval and the burn,
+// paying their gas in its own USDC (Arc's gas coin); Circle mints on Base for its fee. Atlas pays
+// nothing. Done once Circle has minted.
+const ARC_CHAIN_ID: u64 = 5042;
+// Gas for the approval and the burn, with room.
+const ARC_GAS: u128 = 400_000;
+static CCTP: std::sync::LazyLock<Option<engine_execution::cctp::CctpClient>> =
+    std::sync::LazyLock::new(|| engine_execution::cctp::CctpClient::new().ok());
+
+async fn arc_rpc(method: &str, params: Value) -> Result<Value, ApiError> {
+    let body: Value = reqwest::Client::new()
+        .post(env_url("ATLAS_ARC_RPC_URL", "https://rpc.mainnet.arc.io"))
+        .timeout(Duration::from_secs(8))
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+        .send()
+        .await
+        .map_err(unavailable)?
+        .json()
+        .await
+        .map_err(unavailable)?;
+    body.get("result")
+        .cloned()
+        .ok_or_else(|| unavailable("Arc RPC omitted result"))
+}
+
+/// What moving `land` from Arc to Base costs: Circle's fee (burned on top) and the Arc gas the
+/// wallet pays in its own USDC. Both come out of the Arc cash.
+pub(super) async fn arc_move_cost(land: u128) -> Result<(u128, u128), ApiError> {
+    let cctp = CCTP
+        .as_ref()
+        .ok_or_else(|| unavailable("CCTP unavailable"))?;
+    let fee = cctp
+        .fee(
+            engine_execution::cctp::ARC_DOMAIN,
+            engine_execution::cctp::BASE_DOMAIN,
+            land,
+        )
+        .await
+        .map_err(unavailable)?;
+    let price = arc_rpc("eth_gasPrice", json!([])).await?;
+    let wei = price
+        .as_str()
+        .and_then(|p| u128::from_str_radix(p.trim_start_matches("0x"), 16).ok())
+        .ok_or_else(|| unavailable("Arc gas price"))?;
+    Ok((fee, arc_gas_units(wei)))
+}
+
+// Arc's gas coin is USDC counted in 18 decimals; cash counts 6. Never under a fifth of a cent.
+fn arc_gas_units(wei_per_gas: u128) -> u128 {
+    (wei_per_gas.saturating_mul(ARC_GAS))
+        .div_ceil(1_000_000_000_000)
+        .max(2_000)
+}
+
+pub(super) async fn plan_arc_move(
+    state: &AppState,
+    owner: String,
+    evm: String,
+    land: u128,
+    fee: u128,
+) -> Result<(String, Vec<Value>), ApiError> {
+    let burn = engine_execution::cctp::arc_to_base(&evm, land, fee)
+        .map_err(|_| bad("Couldn't move your Arc cash"))?;
+    let txs: Vec<(String, String)> = burn
+        .calls
+        .iter()
+        .map(|c| (c.to.clone(), c.data.clone()))
+        .collect();
+    let steps = txs
+        .iter()
+        .map(|(to, data)| json!({"chain":"arc","chainId":ARC_CHAIN_ID,"to":to,"data":data,"value":"0"}))
+        .collect();
+    let intent_id = state
+        .markets
+        .register_txs(owner, evm, "arc", txs, false)
+        .await?;
+    Ok((intent_id, steps))
+}
+
+// Both Arc transactions must be the planned ones from this wallet and succeed; then Circle says
+// when the mint on Base is done.
+async fn arc_status(
+    state: &AppState,
+    intent_id: &str,
+    current: StoredIntent,
+) -> Result<IntentStatus, ApiError> {
+    if current.status.state != "pending" || current.status.stage != "settle" {
+        return Ok(current.status);
+    }
+    let mut status = current.status.clone();
+    for (index, hash) in status.tx_ids.iter().enumerate() {
+        let tx = arc_rpc("eth_getTransactionByHash", json!([hash])).await?;
+        if tx.is_null() {
+            return Ok(status);
+        }
+        let (expected_to, expected_input) = &current.expected[index];
+        if !tx["from"]
+            .as_str()
+            .unwrap_or_default()
+            .eq_ignore_ascii_case(&current.wallet)
+            || tx["to"].as_str().unwrap_or_default().to_ascii_lowercase() != *expected_to
+            || tx["input"]
+                .as_str()
+                .unwrap_or_default()
+                .to_ascii_lowercase()
+                != *expected_input
+        {
+            status.state = "failed".into();
+            status.error = Some("reported transaction does not match the signed plan".into());
+            break;
+        }
+        let receipt = arc_rpc("eth_getTransactionReceipt", json!([hash])).await?;
+        if receipt.is_null() {
+            return Ok(status);
+        }
+        if receipt["status"].as_str() != Some("0x1") {
+            status.state = "failed".into();
+            status.error = Some("The move didn't go through. Your cash is still on Arc.".into());
+            break;
+        }
+    }
+    if status.state == "pending" {
+        let burn = status.tx_ids.last().cloned().unwrap_or_default();
+        let cctp = CCTP
+            .as_ref()
+            .ok_or_else(|| unavailable("CCTP unavailable"))?;
+        match cctp.status(engine_execution::cctp::ARC_DOMAIN, &burn).await {
+            Ok(engine_execution::cctp::Transfer::Landed { mint_tx }) => {
+                status.state = "filled".into();
+                status.tx_ids.push(mint_tx);
+            }
+            // Held (a fee that moved, a limit) still mints, later: keep asking.
+            Ok(engine_execution::cctp::Transfer::Held(reason)) => {
+                eprintln!("arc move {intent_id}: Circle holding it ({reason})");
+                return Ok(status);
+            }
+            _ => return Ok(status),
+        }
+    }
+    let mut updated = current.clone();
+    updated.status = status.clone();
+    if !state
+        .markets
+        .replace_plan(intent_id, &current, &updated)
+        .await?
+    {
+        return Ok(state
+            .markets
+            .get_intent(intent_id)
+            .await?
+            .map_or(updated.status, |i| i.status));
+    }
+    Ok(status)
 }
 
 // A Relay fee as quoted to the user: what Relay asks now, with room for it moving by a hair before
@@ -5565,15 +5731,15 @@ pub(super) async fn signed(
         state.markets.save_intent(&intent_id, &updated).await?;
         return Ok(Json(updated.status));
     }
-    if current.chain == "base" {
+    if current.chain == "base" || current.chain == "arc" {
         if !body.signed.is_empty()
             || body.sent.len() != current.expected.len()
             || body
                 .sent
                 .iter()
-                .any(|s| s.chain != "base" || !valid_hash(&s.id))
+                .any(|s| s.chain != current.chain || !valid_hash(&s.id))
         {
-            return Err(bad("signed report does not match Base execution plan"));
+            return Err(bad("signed report does not match the execution plan"));
         }
         status.tx_ids = body.sent.iter().map(|s| s.id.clone()).collect();
         status.stage = "settle".into();
@@ -5830,6 +5996,9 @@ pub(super) async fn intent_status(
             StatusCode::FORBIDDEN,
             "intent belongs to another user".into(),
         ));
+    }
+    if current.chain == "arc" {
+        return arc_status(&state, &intent_id, current).await.map(Json);
     }
     if current.status.state == "pending" && current.status.stage == "fund" {
         if let Some(reserve) = &current.fee_reserve {
@@ -6712,6 +6881,16 @@ fn received_units(receipt: &Value, token: &str, wallet: &str) -> Option<u128> {
         total = Some(total.unwrap_or(0).checked_add(amount)?);
     }
     total
+}
+
+#[cfg(test)]
+mod arc_tests {
+    #[test]
+    fn arc_gas_is_counted_in_cash_units() {
+        // 25 gwei-equivalent × 400k gas = 0.01 USDC.
+        assert_eq!(super::arc_gas_units(25_000_000_000), 10_000);
+        assert_eq!(super::arc_gas_units(1), 2_000);
+    }
 }
 
 #[cfg(test)]
