@@ -14,6 +14,7 @@ mod hl;
 mod markets;
 mod near_intents;
 mod notifications;
+mod payouts;
 mod pending;
 mod pin;
 mod pockets;
@@ -259,6 +260,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/onramp/bank", post(daya::onramp_open))
         .route("/v1/onramp/bank/{id}", get(daya::onramp_status))
         .route("/v1/daya/webhook", post(daya::webhook))
+        .route("/v1/payouts/countries", get(payouts::countries))
+        .route("/v1/payouts/quote", post(payouts::quote))
+        .route(
+            "/v1/payouts/quotes/{quote_id}/execute",
+            post(payouts::execute),
+        )
         .route("/v1/moves/quote", post(pockets::quote))
         .route(
             "/v1/moves/quotes/{quote_id}/execute",

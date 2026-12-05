@@ -1,0 +1,292 @@
+//! Mento on Celo: USDC into a country's own stablecoin (KESm, GHSm, …), paid straight to a wallet.
+//!
+//! The route is Celo USDC → USDm in Mento's USDC pool, then USDm → the local coin at Mento's oracle
+//! rate. Its router pays the output to any address, so the recipient gets it in the same call and
+//! nothing is left behind. FX oracles stop on weekends; quotes then fail with [`MentoError::Closed`].
+//! Checked on Celo on 2026-12-05.
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::time::Duration;
+
+pub const ROUTER: &str = "0x4861840c2efb2b98312b0ae34d86fd73e8f9b6f6";
+pub const CELO_USDC: &str = "0xceba9300f2b948710d2653dd7b07f33a8b32118c";
+pub const USDM: &str = "0x765de816845861e75a25fca122bb6898b8b1282a";
+// USDC/USDm pools, and the pools over Mento's oracle exchanges (USDm ↔ local coins).
+const POOL_FACTORY: &str = "0xa849b475fe5a4b5c9c3280152c7a1945b907613b";
+const ORACLE_FACTORY: &str = "0x22abd4adf6aab38ac1022352d496a07acee5acb3";
+const FORNO: &str = "https://forno.celo.org";
+// What's sent on top of the exact price, for the rate moving before it lands. It goes to the
+// recipient, never to anyone else: the swap pays out everything it makes.
+pub const ROOM_BPS: u128 = 20;
+
+/// A local coin: its ISO currency and its token on Celo (18 decimals).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Coin {
+    pub currency: &'static str,
+    pub symbol: &'static str,
+    pub token: &'static str,
+}
+
+pub const COINS: &[Coin] = &[
+    Coin {
+        currency: "KES",
+        symbol: "KESm",
+        token: "0x456a3d042c0dbd3db53d5489e98dfb038553b0d0",
+    },
+    Coin {
+        currency: "GHS",
+        symbol: "GHSm",
+        token: "0xfaea5f3404bba20d3cc2f8c4b0a888f55a3c7313",
+    },
+    Coin {
+        currency: "ZAR",
+        symbol: "ZARm",
+        token: "0x4c35853a3b4e647fd266f4de678dcc8fec410bf6",
+    },
+    Coin {
+        currency: "XOF",
+        symbol: "XOFm",
+        token: "0x73f93dcc49cb8a239e2032663e9475dd5ef29a08",
+    },
+    Coin {
+        currency: "NGN",
+        symbol: "NGNm",
+        token: "0xe2702bd97ee33c88c8f6f92da3b733608aa76f71",
+    },
+    Coin {
+        currency: "PHP",
+        symbol: "PHPm",
+        token: "0x105d4a9306d2e55a71d2eb95b81553ae1dc20d7b",
+    },
+    Coin {
+        currency: "BRL",
+        symbol: "BRLm",
+        token: "0xe8537a3d056da446677b9e9d6c5db704eaab4787",
+    },
+    Coin {
+        currency: "COP",
+        symbol: "COPm",
+        token: "0x8a567e2ae79ca692bd748ab832081c45de4041ea",
+    },
+    Coin {
+        currency: "AUD",
+        symbol: "AUDm",
+        token: "0x7175504c455076f15c04a2f90a8e352281f492f9",
+    },
+    Coin {
+        currency: "CAD",
+        symbol: "CADm",
+        token: "0xff4ab19391af240c311c54200a492233052b6325",
+    },
+];
+
+pub fn coin(currency: &str) -> Option<Coin> {
+    COINS.iter().copied().find(|c| c.currency == currency)
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum MentoError {
+    #[error("Celo didn't answer: {0}")]
+    Http(#[from] reqwest::Error),
+    /// Mento's FX rates are off (weekends): nothing can be quoted until they're back.
+    #[error("Mento's rates are paused")]
+    Closed,
+    #[error("Mento refused: {0}")]
+    Refused(String),
+    #[error("Mento's answer changed shape")]
+    Invalid,
+}
+
+// (from, to, factory) hops for USDC → `coin`.
+fn route(coin: &Coin) -> [(&'static str, &'static str, &'static str); 2] {
+    [
+        (CELO_USDC, USDM, POOL_FACTORY),
+        (USDM, coin.token, ORACLE_FACTORY),
+    ]
+}
+
+fn word(n: u128) -> String {
+    format!("{n:064x}")
+}
+
+fn word_address(address: &str) -> String {
+    format!(
+        "{:0>64}",
+        address.trim_start_matches("0x").to_ascii_lowercase()
+    )
+}
+
+fn encoded_route(coin: &Coin) -> String {
+    let hops = route(coin);
+    let mut out = word(hops.len() as u128);
+    for (from, to, factory) in hops {
+        out += &word_address(from);
+        out += &word_address(to);
+        out += &word_address(factory);
+    }
+    out
+}
+
+/// The two calls that turn `usdc_in` Celo USDC into at least `min_out` of `coin` for `recipient`:
+/// an exact approval of the router, then the swap paying the recipient directly.
+pub fn swap_calls(
+    coin: &Coin,
+    usdc_in: u128,
+    min_out: u128,
+    recipient: &str,
+    deadline: u64,
+) -> [(String, String); 2] {
+    let approve = format!("0x095ea7b3{}{}", word_address(ROUTER), word(usdc_in));
+    // swapExactTokensForTokens(amountIn, amountOutMin, (from,to,factory)[], to, deadline)
+    let swap = format!(
+        "0x3375aa2a{}{}{}{}{}{}",
+        word(usdc_in),
+        word(min_out),
+        word(5 * 32),
+        word_address(recipient),
+        word(deadline.into()),
+        encoded_route(coin),
+    );
+    [(CELO_USDC.to_string(), approve), (ROUTER.to_string(), swap)]
+}
+
+#[derive(Clone)]
+pub struct MentoClient {
+    http: Client,
+    rpc: String,
+}
+
+impl MentoClient {
+    pub fn new(rpc: Option<String>) -> Result<Self, MentoError> {
+        Ok(Self {
+            http: Client::builder()
+                .timeout(Duration::from_secs(8))
+                // Forno refuses requests without one.
+                .user_agent("atlas-engine")
+                .build()?,
+            rpc: rpc
+                .filter(|r| !r.is_empty())
+                .unwrap_or_else(|| FORNO.into()),
+        })
+    }
+
+    /// How much of `coin` `usdc_in` Celo USDC buys right now (18 decimals).
+    pub async fn amount_out(&self, coin: &Coin, usdc_in: u128) -> Result<u128, MentoError> {
+        // getAmountsOut(amountIn, (from,to,factory)[])
+        let data = format!(
+            "0x66e56f6d{}{}{}",
+            word(usdc_in),
+            word(64),
+            encoded_route(coin)
+        );
+        let body: Value = self
+            .http
+            .post(&self.rpc)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":"eth_call",
+                "params":[{"to":ROUTER,"data":data},"latest"]}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        last_amount(&body)
+    }
+
+    /// The Celo USDC to swap so that at least `want` of `coin` lands, with [`ROOM_BPS`] on top.
+    /// Mento's rate is close to linear in the amount, so one look at a guess and one correction
+    /// settle it.
+    pub async fn usdc_for(&self, coin: &Coin, want: u128) -> Result<u128, MentoError> {
+        const PROBE: u128 = 100_000_000; // $100
+        let per_probe = self.amount_out(coin, PROBE).await?;
+        let guess = scale(want, PROBE, per_probe)?;
+        let got = self.amount_out(coin, guess).await?;
+        let exact = scale(want, guess, got)?;
+        Ok(exact + (exact * ROOM_BPS).div_ceil(10_000))
+    }
+}
+
+// `want` scaled by in/out, rounded up.
+fn scale(want: u128, input: u128, output: u128) -> Result<u128, MentoError> {
+    if output == 0 {
+        return Err(MentoError::Invalid);
+    }
+    want.checked_mul(input)
+        .map(|n| n.div_ceil(output))
+        .ok_or(MentoError::Invalid)
+}
+
+// The last uint256 of a uint256[] return, or why the call reverted.
+fn last_amount(body: &Value) -> Result<u128, MentoError> {
+    if let Some(error) = body.get("error") {
+        let text = error["message"].as_str().unwrap_or_default().to_string();
+        if text.contains("no valid median") || text.contains("rate is expired") {
+            return Err(MentoError::Closed);
+        }
+        return Err(MentoError::Refused(text));
+    }
+    let hex = body["result"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("0x"))
+        .ok_or(MentoError::Invalid)?;
+    if hex.len() < 128 + 64 || hex.len() % 64 != 0 {
+        return Err(MentoError::Invalid);
+    }
+    let last = &hex[hex.len() - 64..];
+    if !last[..32].bytes().all(|b| b == b'0') {
+        return Err(MentoError::Invalid);
+    }
+    u128::from_str_radix(&last[32..], 16).map_err(|_| MentoError::Invalid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_swap_pays_the_recipient_through_usdm() {
+        let kes = coin("KES").unwrap();
+        let [approve, swap] = swap_calls(
+            &kes,
+            10_020_000,
+            1_290_000_000_000_000_000_000,
+            "0x2222222222222222222222222222222222222222",
+            1_800_000_000,
+        );
+        assert_eq!(approve.0, CELO_USDC);
+        assert_eq!(
+            approve.1,
+            "0x095ea7b30000000000000000000000004861840c2efb2b98312b0ae34d86fd73e8f9b6f6000000000000000000000000000000000000000000000000000000000098e4a0"
+        );
+        assert_eq!(swap.0, ROUTER);
+        // Checked against `cast calldata` for the same arguments.
+        assert_eq!(swap.1, include_str!("fixtures/mento-kes-swap.txt").trim());
+    }
+
+    #[test]
+    fn quotes_read_the_last_hop_and_weekends_read_as_closed() {
+        // Live USDC → USDm on 2026-12-05: [10 USDC, 9.996499 USDm].
+        let body = serde_json::json!({"result":"0x0000000000000000000000000000000000000000000000000000000000000020000000000000000000000000000000000000000000000000000000000000000200000000000000000000000000000000000000000000000000000000009896800000000000000000000000000000000000000000000000008aba5920ba338000"});
+        assert_eq!(last_amount(&body).unwrap(), 0x8aba5920ba338000);
+        let weekend =
+            serde_json::json!({"error":{"code":3,"message":"execution reverted: no valid median"}});
+        assert!(matches!(last_amount(&weekend), Err(MentoError::Closed)));
+        assert!(matches!(
+            last_amount(&serde_json::json!({"error":{"message":"execution reverted"}})),
+            Err(MentoError::Refused(_))
+        ));
+    }
+
+    #[test]
+    fn usdc_needed_scales_up_and_never_down() {
+        // 129 KES per USDC: 1,290 KES needs 10 USDC.
+        assert_eq!(
+            scale(1_290 * 10u128.pow(18), 1_000_000, 129 * 10u128.pow(18)).unwrap(),
+            10_000_000
+        );
+        assert_eq!(scale(1, 3, 2).unwrap(), 2);
+        assert!(scale(1, 1, 0).is_err());
+        assert!(COINS
+            .iter()
+            .all(|c| c.token.len() == 42 && c.symbol.ends_with('m')));
+    }
+}
