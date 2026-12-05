@@ -44,6 +44,9 @@ pub struct QuoteRequest<'a> {
     pub deadline: &'a str,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub app_fees: Vec<AppFee>,
+    /// "MEMO" where deposits share one address and a memo tells them apart (Stellar).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deposit_mode: Option<&'static str>,
 }
 /// A fee 1Click takes for the app out of what it swaps, in basis points, paid to a NEAR account when
 /// the swap settles (a refunded swap pays none).
@@ -78,6 +81,7 @@ impl<'a> QuoteRequest<'a> {
             refund_type: "INTENTS",
             deadline,
             app_fees: Vec::new(),
+            deposit_mode: None,
         }
     }
     pub fn exact_input(
@@ -103,6 +107,7 @@ impl<'a> QuoteRequest<'a> {
             refund_type: "ORIGIN_CHAIN",
             deadline,
             app_fees: Vec::new(),
+            deposit_mode: None,
         }
     }
     /// Fix what the recipient gets; 1Click adds fees and the input-side price buffer to amount_in.
