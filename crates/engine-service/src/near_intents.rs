@@ -1937,17 +1937,6 @@ pub(super) async fn deposit_status(
 const CELO_USDC_ID: &str = "celo-usdc";
 const WITHDRAW_FIRST: &[DepositOption] = &[
     DepositOption {
-        id: CELO_USDC_ID,
-        label: "USDC on Celo",
-        network: "Celo",
-        asset: "USDC",
-        asset_id: "",
-        dollar: true,
-        asset_icon: "https://cdn.layerswap.io/layerswap/currencies/usdc.png",
-        chain_icon: Some("https://cdn.layerswap.io/layerswap/networks/celo_mainnet.png"),
-        featured: true,
-    },
-    DepositOption {
         id: "solana-usdc",
         label: "USDC on Solana",
         network: "Solana",
@@ -1967,6 +1956,17 @@ const WITHDRAW_FIRST: &[DepositOption] = &[
         dollar: true,
         asset_icon: "https://cdn.layerswap.io/layerswap/currencies/usdc.png",
         chain_icon: Some("https://cdn.layerswap.io/layerswap/networks/base_mainnet.png"),
+        featured: true,
+    },
+    DepositOption {
+        id: CELO_USDC_ID,
+        label: "USDC on Celo",
+        network: "Celo",
+        asset: "USDC",
+        asset_id: "",
+        dollar: true,
+        asset_icon: "https://cdn.layerswap.io/layerswap/currencies/usdc.png",
+        chain_icon: Some("https://cdn.layerswap.io/layerswap/networks/celo_mainnet.png"),
         featured: true,
     },
 ];
@@ -7981,7 +7981,7 @@ mod tests {
         let ids: Vec<_> = super::withdraw_options().map(|o| o.id).collect();
         let unique: std::collections::HashSet<_> = ids.iter().collect();
         assert_eq!(ids.len(), unique.len());
-        assert_eq!(&ids[..2], ["solana-usdc", "base-usdc"]);
+        assert_eq!(&ids[..3], ["solana-usdc", "base-usdc", "celo-usdc"]);
         let option = super::withdraw_options()
             .find(|o| o.id == "tron-usdt")
             .unwrap();
