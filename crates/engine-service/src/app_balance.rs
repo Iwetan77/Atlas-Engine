@@ -147,6 +147,11 @@ pub(super) async fn sol_bought_by(state: &AppState, user_id: &str) -> Result<u12
 
 const ARC_USDC: &str = "0x3600000000000000000000000000000000000000";
 
+/// The user's USDC on Arc (6 decimals).
+pub(super) async fn arc_cash(wallet: &str) -> Result<u128, ApiError> {
+    arc_balance(wallet).await
+}
+
 async fn arc_balance(wallet: &str) -> Result<u128, ApiError> {
     if wallet.len() != 42
         || !wallet.starts_with("0x")
