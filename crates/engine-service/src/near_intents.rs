@@ -1933,7 +1933,20 @@ pub(super) async fn deposit_status(
 // Withdrawing to a wallet outside Atlas: cash leaves the balance as one of these coins, sent by
 // 1Click straight to the address the user pastes. USDC on Solana and Base first, then every coin
 // people can deposit from, the other way round.
+// USDC to a Celo wallet goes through Relay, not 1Click (see celo_withdraw_quote).
+const CELO_USDC_ID: &str = "celo-usdc";
 const WITHDRAW_FIRST: &[DepositOption] = &[
+    DepositOption {
+        id: CELO_USDC_ID,
+        label: "USDC on Celo",
+        network: "Celo",
+        asset: "USDC",
+        asset_id: "",
+        dollar: true,
+        asset_icon: "https://cdn.layerswap.io/layerswap/currencies/usdc.png",
+        chain_icon: Some("https://cdn.layerswap.io/layerswap/networks/celo_mainnet.png"),
+        featured: true,
+    },
     DepositOption {
         id: "solana-usdc",
         label: "USDC on Solana",
@@ -1992,7 +2005,7 @@ fn address_fits(network: &str, address: &str) -> bool {
         && match network {
             "Solana" => is_solana(address),
             "Base" | "Ethereum" | "Arbitrum" | "BNB Chain" | "Polygon" | "Optimism"
-            | "Avalanche" | "Monad" => is_evm(address),
+            | "Avalanche" | "Monad" | "Celo" => is_evm(address),
             "Sui" => address.len() == 66 && address.starts_with("0x") && hex(&address[2..]),
             "Tron" => address.len() == 34 && address.starts_with('T') && is_solana(address),
             "NEAR" => near_account(address) || (address.len() == 64 && hex(address)),
@@ -2218,6 +2231,9 @@ pub(super) async fn withdraw_quote(
     headers: HeaderMap,
     Json(req): Json<WithdrawRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    if req.network_id == CELO_USDC_ID {
+        return celo_withdraw_quote(&state, &headers, req).await;
+    }
     let fee_to = fee_account().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         "Withdrawing to a wallet isn't switched on yet.".into(),
@@ -2340,6 +2356,9 @@ pub(super) async fn withdraw_execute(
     Path(quote_id): Path<String>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
+    if quote_id.starts_with(CELO_QUOTE) {
+        return celo_withdraw_execute(&state, &headers, &quote_id).await;
+    }
     let fee_to = fee_account().ok_or((
         StatusCode::SERVICE_UNAVAILABLE,
         "Withdrawing to a wallet isn't switched on yet.".into(),
@@ -2508,6 +2527,186 @@ pub(super) async fn withdraw_execute(
     receipt.symbol = stored.option.asset.into();
     receipt.icon_url = Some(stored.option.asset_icon.into());
     receipt.usdc_units = Some((stored.amount + stored.network_fee).to_string());
+    receipt.title = transactions::title(&receipt.kind, &receipt.symbol);
+    state.history.put(&receipt).await?;
+    Ok(Json(plan))
+}
+
+// ── USDC to a Celo wallet ─────────────────────────────────────────────────────────────────────
+// Paid from Spendable through Relay: the user signs one authorization and Relay's solver pays
+// every network fee out of the cash it's handed, so nobody needs CELO or ETH. The fee is Relay's
+// (a few cents), shown with room for it moving a hair; a bigger move asks for a fresh quote.
+const CELO_QUOTE: &str = "near-wcelo-";
+
+#[derive(Clone)]
+struct CeloQuote {
+    owner: String,
+    wallet: String,
+    address: String,
+    receive: u128,
+    fee: u128,
+    currency: String,
+    expires: u64,
+}
+
+fn celo_quotes() -> &'static std::sync::Mutex<HashMap<String, CeloQuote>> {
+    static QUOTES: std::sync::OnceLock<std::sync::Mutex<HashMap<String, CeloQuote>>> =
+        std::sync::OnceLock::new();
+    QUOTES.get_or_init(Default::default)
+}
+
+async fn celo_withdraw_quote(
+    state: &AppState,
+    headers: &HeaderMap,
+    req: WithdrawRequest,
+) -> Result<Json<Value>, ApiError> {
+    let user = app_balance::verified_wallets(state, headers).await?;
+    let wallet = user
+        .evm_wallet
+        .clone()
+        .filter(|w| !w.is_empty())
+        .ok_or_else(|| conflict("Your wallet isn't ready yet. Try again in a minute."))?;
+    let address = req.address.trim().to_owned();
+    if !is_evm(&address) {
+        return Err(bad(
+            "That isn't a Celo address. Check it and paste it again.",
+        ));
+    }
+    if address.eq_ignore_ascii_case(&wallet) {
+        return Err(bad(
+            "That's your own Atlas wallet. Paste the wallet you're withdrawing to.",
+        ));
+    }
+    let currency = req.amount.currency.clone();
+    markets::checked_currency(&currency)?;
+    let rate = app_balance::fx_rate(&currency).await?;
+    let receive = markets::parse_micros(&req.amount.amount)?
+        .checked_mul(1_000_000)
+        .ok_or_else(|| bad("amount too large"))?
+        .div_ceil(rate);
+    markets::check_limits(receive, &currency, rate)?;
+    let moved = state
+        .relay_link
+        .base_to_celo(&wallet, &address, receive)
+        .await
+        .map_err(|error| {
+            eprintln!("celo withdraw: Relay didn't quote ({error})");
+            venue("Withdrawing to Celo isn't available right now. Try again shortly.")
+        })?;
+    let fee = markets::fee_room(moved.amount_in_units.saturating_sub(receive));
+    let cash = state
+        .markets
+        .base
+        .balance_of(BASE_USDC, &wallet)
+        .await
+        .map_err(markets::unavailable)?;
+    if cash < receive + fee {
+        return Err(markets::not_enough_spendable(cash, 0, &currency, rate));
+    }
+    let quote_id = format!("{CELO_QUOTE}{}", now());
+    let quote_id = format!("{quote_id}-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+    let expires = now() + 30_000;
+    celo_quotes().lock().map_err(internal)?.insert(
+        quote_id.clone(),
+        CeloQuote {
+            owner: user.user_id,
+            wallet,
+            address: address.clone(),
+            receive,
+            fee,
+            currency: currency.clone(),
+            expires,
+        },
+    );
+    Ok(Json(json!({
+        "quoteId": quote_id,
+        "networkId": CELO_USDC_ID,
+        "label": "USDC on Celo",
+        "network": "Celo",
+        "asset": "USDC",
+        "address": address,
+        "send": money(receive + fee, &currency, rate),
+        "fee": money(fee, &currency, rate),
+        "networkFee": money(0, &currency, rate),
+        "receive": {"amount": markets::format_units(receive, 6), "symbol": "USDC", "value": req.amount},
+        "timeEstimateSec": 5,
+        "expiresAtUnixMs": expires,
+    })))
+}
+
+async fn celo_withdraw_execute(
+    state: &AppState,
+    headers: &HeaderMap,
+    quote_id: &str,
+) -> Result<Json<Value>, ApiError> {
+    let user = app_balance::verified_wallets(state, headers).await?;
+    // A quote makes one plan, however often the app retries.
+    let stored = celo_quotes()
+        .lock()
+        .map_err(internal)?
+        .remove(quote_id)
+        .ok_or_else(|| conflict("quote already used; request a fresh quote"))?;
+    if stored.owner != user.user_id {
+        return Err((
+            StatusCode::FORBIDDEN,
+            "quote belongs to another user".into(),
+        ));
+    }
+    if stored.expires < now() {
+        return Err(conflict("quote expired; request a fresh quote"));
+    }
+    if user.evm_wallet.as_deref() != Some(stored.wallet.as_str()) {
+        return Err(conflict("Privy wallet changed; request a fresh quote"));
+    }
+    let rate = app_balance::fx_rate(&stored.currency).await?;
+    let moved = state
+        .relay_link
+        .base_to_celo(&stored.wallet, &stored.address, stored.receive)
+        .await
+        .map_err(|_| venue("Withdrawing to Celo isn't available right now. Try again shortly."))?;
+    let fee = moved.amount_in_units.saturating_sub(stored.receive);
+    if fee > stored.fee {
+        return Err(conflict(
+            "The network fee changed. Check a fresh quote; nothing was sent.",
+        ));
+    }
+    let cash = state
+        .markets
+        .base
+        .balance_of(BASE_USDC, &stored.wallet)
+        .await
+        .map_err(markets::unavailable)?;
+    if cash < moved.amount_in_units {
+        return Err(markets::not_enough_spendable(
+            cash,
+            0,
+            &stored.currency,
+            rate,
+        ));
+    }
+    let total = moved.amount_in_units;
+    let (intent_id, transactions) = markets::plan_relay_move(
+        state,
+        user.user_id.clone(),
+        stored.wallet.clone(),
+        "base",
+        moved,
+    )
+    .await?;
+    let summary = vec![
+        json!({"label":"To","value":short_address(&stored.address)}),
+        json!({"label":"Network","value":"USDC on Celo"}),
+        json!({"label":"They receive","value":markets::say_money(stored.receive, &stored.currency, rate)}),
+        json!({"label":"In coins","value":format!("{} USDC", short_units(&markets::format_units(stored.receive, 6)))}),
+        json!({"label":"Fee","value":markets::say_money(fee, &stored.currency, rate)}),
+        json!({"label":"Total from cash","value":markets::say_money(total, &stored.currency, rate)}),
+    ];
+    let plan = json!({"intentId":intent_id,"kind":"withdraw","summary":summary,
+        "transactions":transactions,"expiresAtUnixMs":now() + 120_000});
+    let mut receipt = transactions::Receipt::plan(&user.user_id, &plan);
+    receipt.symbol = "USDC".into();
+    receipt.icon_url = Some("https://cdn.layerswap.io/layerswap/currencies/usdc.png".into());
+    receipt.usdc_units = Some(total.to_string());
     receipt.title = transactions::title(&receipt.kind, &receipt.symbol);
     state.history.put(&receipt).await?;
     Ok(Json(plan))
