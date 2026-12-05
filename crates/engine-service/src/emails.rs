@@ -1013,7 +1013,7 @@ async fn watch_one(state: &AppState, user_id: &str, contact: &Contact) -> Result
             let message = Message {
                 subject: format!("Your {symbol} position was liquidated"),
                 lead: format!(
-                    "{symbol} reached your liquidation price, so your position was closed. The margin in it is gone, but nothing else in your balance was touched."
+                    "{symbol} hit your liquidation price and the position closed. Its margin is gone; the rest of your balance is untouched."
                 ),
                 heading: "Liquidated".into(),
                 amount: Some(say(lost)),
@@ -1055,9 +1055,9 @@ async fn watch_one(state: &AppState, user_id: &str, contact: &Contact) -> Result
                 format!("Stop loss hit on {symbol}")
             },
             lead: if take_profit {
-                format!("{symbol} reached your take profit, so your position closed with a gain. The cash stays in your Atlas balance.")
+                format!("{symbol} hit your take profit and the position closed with a gain.")
             } else {
-                format!("{symbol} reached your stop loss, so your position closed before it could lose more. What's left stays in your Atlas balance.")
+                format!("{symbol} hit your stop loss and the position closed. What's left is in your balance.")
             },
             heading: if take_profit {
                 "Take profit"
@@ -1103,7 +1103,7 @@ async fn watch_one(state: &AppState, user_id: &str, contact: &Contact) -> Result
         let message = Message {
             subject: format!("Your {symbol} position is close to liquidation"),
             lead: format!(
-                "{symbol} is at ${}, close to your liquidation price of ${}. If it gets there, the margin in this position is lost. You can close it, or part of it, in Atlas, or set a stop loss.",
+                "{symbol} is at ${}, near your liquidation price of ${}. Close some or set a stop loss to keep your margin.",
                 trim_price(mark),
                 trim_price(liq)
             ),

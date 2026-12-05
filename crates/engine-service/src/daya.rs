@@ -1156,8 +1156,10 @@ fn merge_deposit(ramp: &mut Ramp, deposit: &Value) -> bool {
         "REQUIRES_REVIEW" | "FLAGGED" => (
             "review",
             Some(match deposit["flag_code"].as_str() {
-                Some("late_deposit") => "The money arrived after the account expired, so it's being reviewed. Contact support if it isn't sorted within a day.",
-                _ => "This payment is being checked. It usually clears; contact support if it takes more than a day.",
+                Some("late_deposit") => {
+                    "Arrived after the account expired, so it's being reviewed."
+                }
+                _ => "Being checked. It usually clears within a day.",
             }),
         ),
         "FAILED" => (
@@ -1168,7 +1170,10 @@ fn merge_deposit(ramp: &mut Ramp, deposit: &Value) -> bool {
                 "The bank payout failed. Contact support with this receipt."
             }),
         ),
-        "REVERSED" => ("failed", Some("This payment was reversed. Contact support.")),
+        "REVERSED" => (
+            "failed",
+            Some("This payment was reversed. Contact support."),
+        ),
         _ => return false,
     };
     let updated = deposit["updated_at"]
@@ -1380,7 +1385,10 @@ async fn observe_inner(
             return Ok(());
         }
         ramp.status = "expired".into();
-        ramp.message = Some("No transfer arrived before this account expired. If you sent money after that, contact support.".into());
+        ramp.message = Some(
+            "Nothing arrived before this account expired. Sent money later? Contact support."
+                .into(),
+        );
         update_receipt(state, &ramp).await?;
         state.daya.keep(&ramp).await?;
     }

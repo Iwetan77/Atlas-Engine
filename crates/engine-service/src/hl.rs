@@ -781,7 +781,7 @@ pub(super) async fn quote(
     let notional = margin * f64::from(req.leverage);
     if notional < MIN_NOTIONAL {
         return Err(conflict(&format!(
-            "The smallest trade here is {} with leverage (Hyperliquid's minimum). Add margin or raise the leverage.",
+            "The smallest trade here is {} with leverage. Add margin or raise leverage.",
             markets::say_money(10_000_000, &currency, rate)
         )));
     }
@@ -1298,7 +1298,7 @@ async fn run(
     if let Some(funding) = intent.funding.clone() {
         let not_moved = |reason: String| {
             eprintln!("hyperliquid margin not moved: {reason}");
-            "Moving your margin didn't go through, so nothing left your balance and nothing was ordered".to_string()
+            "Your margin didn't move, so nothing was ordered".to_string()
         };
         if let (Some(typed), Some(api)) = (&funding.base_typed_data, &funding.base_api) {
             let signature = gasless::verify(
@@ -1352,10 +1352,13 @@ async fn run(
             match state.relay_link.state(&funding.request_id).await {
                 Ok(engine_execution::layerswap::SwapState::Completed) => break,
                 Ok(engine_execution::layerswap::SwapState::Failed(_)) => {
-                    return Err("Moving your margin didn't go through; it's on its way back to your balance. Nothing was ordered".into());
+                    return Err(
+                        "Your margin is on its way back to your balance. Nothing was ordered"
+                            .into(),
+                    );
                 }
                 _ if tokio::time::Instant::now() > deadline => {
-                    return Err("Your margin is taking longer than usual to arrive. It will show in your balance; nothing was ordered".into());
+                    return Err("Your margin is slow to arrive. Nothing was ordered".into());
                 }
                 _ => tokio::time::sleep(Duration::from_secs(2)).await,
             }
@@ -1748,7 +1751,9 @@ async fn cash_out(state: &AppState, headers: &HeaderMap, intent: &mut HlIntent) 
     }
     if let Err(reason) = move_to_cash(state, headers, intent).await {
         intent.status.stage = "sign".into();
-        intent.status.error=Some(format!("The position closed. Cash is still in your perps account; cash return needs attention ({reason})."));
+        intent.status.error = Some(format!(
+            "The position closed. Its cash is still in your perps account ({reason})."
+        ));
     }
 }
 
@@ -1907,8 +1912,7 @@ fn filled(answer: &Value) -> Result<(), String> {
     }
     let reason = status["error"].as_str().unwrap_or("not filled");
     Err(if reason.contains("could not immediately match") {
-        "Nobody on Hyperliquid filled this near the price you saw. Nothing was ordered; try again."
-            .into()
+        "No one filled this near your price. Nothing was ordered; try again.".into()
     } else {
         format!("Hyperliquid didn't fill the order ({reason})")
     })
@@ -2099,7 +2103,7 @@ async fn signed_cashout(
             }
             Err(reason) => {
                 intent.status.state = "failed".into();
-                intent.status.error=Some(format!("The position closed, but cash return could not be verified ({reason}). Check cash and perps balances."));
+                intent.status.error=Some(format!("The position closed, but its cash isn't back yet ({reason}). Check your balance."));
             }
         }
         let _ = state.hl.intents.put(&id, &intent).await;
@@ -2231,9 +2235,7 @@ mod tests {
         assert!(filled(&ok).is_ok());
         let missed = json!({"result":{"status":"ok","response":{"type":"order","data":{"statuses":[
             {"error":"Order could not immediately match against any resting orders. asset=74"}]}}}});
-        assert!(filled(&missed)
-            .unwrap_err()
-            .contains("Nobody on Hyperliquid"));
+        assert!(filled(&missed).unwrap_err().contains("No one filled this"));
         let refused =
             json!({"result":{"status":"err","response":"Must deposit before performing actions."}});
         assert!(filled(&refused).unwrap_err().contains("Must deposit"));

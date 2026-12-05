@@ -29,8 +29,7 @@ pub(super) async fn resume(
     if !id.starts_with("hl-") {
         return Err((
             StatusCode::CONFLICT,
-            "This buy stopped earlier and won't be finished now. Its cash is in your balance."
-                .into(),
+            "This buy stopped and won't finish. Its cash is in your balance.".into(),
         ));
     }
     let next = hl::resume_close(state, id.clone(), headers).await?.0;

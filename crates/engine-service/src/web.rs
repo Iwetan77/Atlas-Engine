@@ -37,8 +37,14 @@ pub(super) async fn claim(
             .map(|handle| format!("@{handle}"))
             .or(link.sender_name)
             .unwrap_or_else(|| "Your friend".into());
-        (format!("{sender} invites you to Atlas"), "A money gift is waiting for you. Open the full private link, sign in and claim it securely.".into(),
-            format!("https://justatlas.xyz/invite/{}", cashlinks::short_code(&link.escrow)))
+        (
+            format!("{sender} invites you to Atlas"),
+            "A money gift is waiting for you. Open the link to claim it.".into(),
+            format!(
+                "https://justatlas.xyz/invite/{}",
+                cashlinks::short_code(&link.escrow)
+            ),
+        )
     } else {
         (
             "You've been invited to Atlas".into(),

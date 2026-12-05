@@ -1066,7 +1066,9 @@ async fn funding(
     if funding_reserve(state, &user, text(&q["funding"], "from")).await?
         > number(&q["funding"], "gasReserve")?
     {
-        return Err(conflict("The network fee reserve changed. Request a new quote; nothing was paid for this purchase."));
+        return Err(conflict(
+            "Network fees changed. Get a new quote; nothing was paid.",
+        ));
     }
     let deposit = bridge(
         state,
@@ -1197,7 +1199,8 @@ pub(super) async fn status(
     }
     if abandoned_auth(&current, now()) {
         current["status"]["state"] = json!("failed");
-        current["status"]["error"] = json!("Wallet setup expired before this action was funded. Your money stays in your wallets. Request a fresh quote.");
+        current["status"]["error"] =
+            json!("Wallet setup expired. Nothing was spent; get a new quote.");
         if state.predictions.replace(&id, &old, &current).await? {
             record(&state, &id, &current).await?;
         } else {
@@ -1264,8 +1267,13 @@ pub(super) async fn status(
                         let rate = text(&q, "rate").parse().unwrap_or(1_000_000);
                         current["status"]["state"] = json!("failed");
                         current["status"]["error"] = json!(format!(
-                            "Not enough for this order ({} in Predictions). Get a new quote or return the cash.",
-                            markets::say_money(number(&account,"cashUnits")?,text(&q,"currency"),rate)));
+                            "Not enough for this order ({} in Predictions). Get a new quote.",
+                            markets::say_money(
+                                number(&account, "cashUnits")?,
+                                text(&q, "currency"),
+                                rate
+                            )
+                        ));
                     }
                 }
             } else if matched.is_some_and(|r| r["status"] == "FAILED") {
@@ -1348,7 +1356,7 @@ pub(super) async fn status(
                 "setup_wait" => {
                     if let Err((_, reason)) = funding(&state, &headers, &id, &mut current).await {
                         current["status"]["state"] = json!("failed");
-                        current["status"]["error"] = json!(format!("{reason} No purchase was submitted. Check your cash in Predictions and Activity."));
+                        current["status"]["error"] = json!(format!("{reason} Nothing was bought."));
                     }
                 }
                 "withdraw_wait" => {
@@ -1397,7 +1405,9 @@ pub(super) async fn next(
         if let Err((code, reason)) = prepare(&state, &headers, &id, &mut current, &step).await {
             if code == StatusCode::CONFLICT {
                 current["status"]["state"] = json!("failed");
-                current["status"]["error"] = json!(format!("{reason} Your unused cash and shares remain in Predictions. Request a fresh quote or return the cash."));
+                current["status"]["error"] = json!(format!(
+                    "{reason} Your cash and shares are still in Predictions."
+                ));
                 if state.predictions.replace(&id, &old, &current).await? {
                     record(&state, &id, &current).await?;
                 }

@@ -2056,7 +2056,7 @@ fn withdraw_refused(
         ));
     }
     venue(format!(
-        "Withdrawing as {label} isn't available right now. Try another coin or try again later."
+        "{label} withdrawals are paused. Try another coin or try later."
     ))
 }
 
@@ -2692,7 +2692,9 @@ async fn sui_recovery_quote(
         return Ok(None);
     };
     if !recoverable_sui(&intent) {
-        return Err(conflict("Your previous purchase needs checking before another payment. Check your asset balance; do not pay again."));
+        return Err(conflict(
+            "Your last purchase is still being checked. Don't pay again.",
+        ));
     }
     let swap = intent
         .then_swap
@@ -2716,7 +2718,7 @@ async fn sui_recovery_quote(
     // The SUI this buy received has to still be there: if it isn't, a swap already used it.
     if held < swap.sui_in {
         return Err(conflict(&format!(
-            "This purchase's SUI has already been used. Check your {} balance; don't pay again.",
+            "This SUI was already used. Check your {} balance; don't pay again.",
             swap.symbol
         )));
     }
@@ -2747,7 +2749,7 @@ async fn sui_recovery_quote(
             "value":money(intent.amount,&req.amount.currency,rate)},
         "price":unit_price(intent.amount,expected,swap.decimals,&req.amount.currency,rate),
         "fee":money(0,&req.amount.currency,rate),"expiresAtUnixMs":expires,
-        "warning":"Finish your already-paid purchase. No new cash payment; network fees come from the received funds."});
+        "warning":"Finish your paid purchase. No new payment needed."});
     let mut recoveries = state.near.recoveries.lock().map_err(internal)?;
     recoveries.retain(|_, r| r.expires > now());
     recoveries.insert(
@@ -2853,7 +2855,7 @@ async fn resume_sui_buy(
             eprintln!("intent {id}: Sui recovery stopped before sending: {reason}");
             current.status.state = "failed".into();
             current.status.error = Some(format!(
-                "Couldn't finish yet ({}). Nothing was sent: your SUI is still in your Sui wallet. Ask for {} again to retry.",
+                "Couldn't finish yet ({}). Your SUI is still in your wallet. Ask for {} again.",
                 short_reason(&reason),
                 swap.symbol
             ));
@@ -2862,7 +2864,7 @@ async fn resume_sui_buy(
             eprintln!("intent {id}: Sui recovery may have been sent: {reason}");
             current.status.state = "failed".into();
             current.status.error = Some(format!(
-                "The swap's result isn't known yet ({}). Don't pay again: check your {} balance in a minute.",
+                "Swap still settling ({}). Don't pay again; check your {} balance soon.",
                 short_reason(&reason),
                 swap.symbol
             ));
@@ -2872,7 +2874,7 @@ async fn resume_sui_buy(
             eprintln!("intent {id}: Sui recovery swap failed on Sui: {reason}");
             current.status.state = "failed".into();
             current.status.error = Some(format!(
-                "The swap didn't go through on Sui ({}). Your SUI is still in your Sui wallet: ask for {} again to retry.",
+                "The swap failed on Sui ({}). Your SUI is still in your wallet. Ask for {} again.",
                 short_reason(&reason),
                 swap.symbol
             ));
@@ -4378,7 +4380,7 @@ async fn mon_buy_quote(
     let back = units_worth(amount, price, token.decimals);
     if back == 0 || mon_cash_quote(&state, &user, &evm, back).await.is_err() {
         return Err(conflict(
-            "Atlas can't sell MON back to cash right now, so it won't buy it. Try again later.",
+            "MON can't be sold back to cash right now, so buying is paused.",
         ));
     }
     let (wallet, from_solana, swap) =
@@ -4597,8 +4599,20 @@ async fn sui_coin_sell_quote(
     let (cash_asset, cash_wallet) = cash_target(&user)?;
     let deadline = deadline_utc(180);
     let units = cashout.to_string();
-    let q=state.near.client.quote(&QuoteRequest::exact_input(&token.asset_id,cash_asset,&units,cash_wallet,
-        &recipient,&deadline,true)).await.map_err(|_|bad("The cashout is below the available route minimum or unavailable. Try a larger amount."))?;
+    let q = state
+        .near
+        .client
+        .quote(&QuoteRequest::exact_input(
+            &token.asset_id,
+            cash_asset,
+            &units,
+            cash_wallet,
+            &recipient,
+            &deadline,
+            true,
+        ))
+        .await
+        .map_err(|_| bad("This cash out is too small or unavailable. Try a larger amount."))?;
     let receive: u128 = q.amount_out.parse().map_err(internal)?;
     let minimum = q
         .min_amount_out
@@ -4757,9 +4771,12 @@ async fn ref_sell_quote(
         &deadline,
         true,
     );
-    let q = state.near.client.quote(&request).await.map_err(|_| {
-        bad("The cashout is below the available route minimum or unavailable. Try a larger amount.")
-    })?;
+    let q = state
+        .near
+        .client
+        .quote(&request)
+        .await
+        .map_err(|_| bad("This cash out is too small or unavailable. Try a larger amount."))?;
     let receive: u128 = q.amount_out.parse().map_err(internal)?;
     let minimum = q
         .min_amount_out
@@ -5284,7 +5301,7 @@ pub(super) async fn quote(
     // Atlas won't buy a coin it can't sell back to cash.
     if !sellable(&state, &headers, &user, &token, amount).await {
         return Err(conflict(&format!(
-            "Atlas can't sell {} back to cash right now, so it won't buy it. Try again later.",
+            "{} can't be sold back to cash right now, so buying is paused.",
             token.symbol
         )));
     }
@@ -6507,7 +6524,10 @@ async fn commit_device_step(
                 current.amount = cashout_after_gas(current.amount, current.sale.as_ref());
                 if current.amount == 0 {
                     current.status.state = "failed".into();
-                    current.status.error=Some("Your sale proceeds are in your wallet, but they do not cover the cash-out and network reserve.".into());
+                    current.status.error = Some(
+                        "Your sale is in your wallet but doesn't cover the cash out and fees."
+                            .into(),
+                    );
                 }
                 current.status.stage = "sign".into();
                 current.deposit_address.clear();
@@ -6569,7 +6589,7 @@ async fn commit_device_step(
             current.status.state = "failed".into();
             current.status.tx_ids.extend(failure.tx_ids);
             current.status.error = Some(format!(
-                "This step may have gone through ({}). Check your balance in a minute before trying again.",
+                "This may have gone through ({}). Check your balance before retrying.",
                 failure.reason
             ));
         }
@@ -6594,7 +6614,9 @@ async fn commit_device_step(
                         .to_string()
                 }
             };
-            current.status.error=Some(format!("This step could not complete ({reason}). Check your asset balance; no new cash payment is needed."));
+            current.status.error = Some(format!(
+                "This step failed ({reason}). Check your balance; no new payment needed."
+            ));
         }
     }
     state.near.save_intent(id, current.clone()).await?;
@@ -7055,7 +7077,8 @@ pub(super) async fn status(
                 "FAILED" | "REFUNDED" => {
                     result.state = "failed".into();
                     result.error = Some(if current.withdraw.is_some() {
-                        "The withdrawal didn't go through, so the cash went back to your balance. No fee was taken.".into()
+                        "The withdrawal failed. Your cash is back in your balance, no fee taken."
+                            .into()
                     } else {
                         format!("1Click {}", venue_status.status)
                     });
