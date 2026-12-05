@@ -95,11 +95,6 @@ const COUNTRIES: &[Country] = &[
         currency: "BRL",
     },
     Country {
-        code: "CO",
-        name: "Colombia",
-        currency: "COP",
-    },
-    Country {
         code: "CA",
         name: "Canada",
         currency: "CAD",
