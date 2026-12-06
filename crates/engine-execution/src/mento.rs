@@ -84,6 +84,25 @@ pub fn coin(currency: &str) -> Option<Coin> {
     COINS.iter().copied().find(|c| c.currency == currency)
 }
 
+/// Tether's dollar on Celo, for anyone whose wallet holds dollars (MiniPay and others). It comes
+/// from USDm through Mento's stable pool, which stays open on weekends.
+pub const USDT: Coin = Coin {
+    currency: "USD",
+    symbol: "USDT",
+    token: crate::celo::USDT,
+};
+
+impl Coin {
+    /// Dollars count in 6 decimals; a country's coin in 18.
+    pub fn decimals(&self) -> u32 {
+        if self.currency == "USD" {
+            6
+        } else {
+            18
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum MentoError {
     #[error("Celo didn't answer: {0}")]
@@ -100,12 +119,15 @@ pub enum MentoError {
 /// One hop of a Mento route: (from, to, factory).
 pub type Hop = (&'static str, &'static str, &'static str);
 
-// (from, to, factory) hops for USDC → `coin`.
+// (from, to, factory) hops for USDC → `coin`: a country's coin over Mento's oracle exchange,
+// a dollar over its stable pool.
 fn route(coin: &Coin) -> [Hop; 2] {
-    [
-        (CELO_USDC, USDM, POOL_FACTORY),
-        (USDM, coin.token, ORACLE_FACTORY),
-    ]
+    let factory = if coin.currency == "USD" {
+        POOL_FACTORY
+    } else {
+        ORACLE_FACTORY
+    };
+    [(CELO_USDC, USDM, POOL_FACTORY), (USDM, coin.token, factory)]
 }
 
 pub(crate) fn word(n: u128) -> String {
@@ -293,6 +315,32 @@ fn last_amount(body: &Value) -> Result<u128, MentoError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn usdt_comes_from_the_stable_pool_in_six_decimals() {
+        assert_eq!(
+            route(&USDT),
+            [
+                (CELO_USDC, USDM, POOL_FACTORY),
+                (USDM, crate::celo::USDT, POOL_FACTORY)
+            ]
+        );
+        assert_eq!(USDT.decimals(), 6);
+        let kes = coin("KES").unwrap();
+        assert_eq!(route(&kes)[1].2, ORACLE_FACTORY);
+        assert_eq!(kes.decimals(), 18);
+        // Nobody's currency is USDT: it's offered next to their own coin, never instead of it.
+        assert!(coin("USD").is_none());
+    }
+
+    #[tokio::test]
+    #[ignore = "reads Celo mainnet"]
+    async fn live_usdt_costs_about_a_dollar_each() {
+        let client = MentoClient::new(None).unwrap();
+        let usdc = client.usdc_for(&USDT, 10_000_000).await.unwrap();
+        println!("10 USDT costs {usdc} USDC");
+        assert!(usdc > 9_900_000 && usdc < 10_100_000);
+    }
 
     #[test]
     fn the_swap_pays_the_recipient_through_usdm() {
