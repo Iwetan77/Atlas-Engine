@@ -282,6 +282,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route("/v1/cashlinks/{link_id}", get(cashlinks::get))
         .route("/v1/cashlinks/{link_id}/claim", post(cashlinks::claim))
+        .route("/v1/cashlinks/{link_id}/banks", post(cashlinks::link_banks))
+        .route("/v1/cashlinks/{link_id}/guess", post(cashlinks::link_guess))
+        .route("/v1/cashlinks/{link_id}/quote", post(cashlinks::quote_to))
+        .route(
+            "/v1/cashlinks/{link_id}/claim-to",
+            post(cashlinks::claim_to),
+        )
         .route("/v1/quotes", post(markets::quote))
         .route(
             "/v1/quotes/{quote_id}/execute",

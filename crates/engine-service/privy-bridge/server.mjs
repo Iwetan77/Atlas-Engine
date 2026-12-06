@@ -78,6 +78,45 @@ const server = createServer(async (request, response) => {
     }catch{send(response,503,{error:'Notification transport unavailable'});}
     return;
   }
+  // Claiming an Atlas Link without signing in: whoever holds the link's secret sends it to a bank
+  // or an @handle. The secret is the escrow's own key, so holding it is the whole permission (it
+  // could sign this itself); these routes only sign what the link routes already allow (a deposit
+  // authorization to a pinned receiver on Base, or one USDC transfer on Arc). Loopback only: the
+  // engine calls them after checking the link. The sender's email and name open their Daya
+  // customer, which pays a bank claim out.
+  const internalLink=['/internal/escrow/address','/internal/escrow/sign','/internal/escrow/arc-payout','/internal/user/contact'];
+  if(request.method==='POST' && internalLink.includes(request.url)){
+    if(!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(request.socket.remoteAddress)){
+      send(response,403,{error:'Internal route'});return;
+    }
+    let input;
+    try{
+      let raw='';for await(const chunk of request){raw+=chunk;if(raw.length>8192)throw new Error('Request too large');}
+      input=JSON.parse(raw||'{}');
+    }catch{send(response,400,{error:'invalid request'});return;}
+    try{
+      if(request.url==='/internal/escrow/address'){
+        send(response,200,{address:escrowKey(input.secret).address});
+      }else if(request.url==='/internal/escrow/sign'){
+        const signed=signForEscrow(input.typedData,input.secret);
+        send(response,200,{escrow:signed.address,signature:signed.signature});
+      }else if(request.url==='/internal/escrow/arc-payout'){
+        const minimum=BigInt(/^(0|[1-9][0-9]{0,30})$/.test(String(input.minimum))?input.minimum:'x');
+        const {address}=escrowKey(input.secret);
+        const paid=await arcPayout({secret:input.secret,to:input.to,minimum,...await arcState(address)});
+        send(response,200,{escrow:paid.escrow,to:paid.to,amount:paid.amount.toString(),raw:paid.raw,hash:paid.hash});
+      }else{
+        if(typeof input.userId!=='string'||!input.userId.startsWith('did:privy:'))throw new Error('invalid user');
+        const user=await privy.users()._get(input.userId);
+        const emailAccount=user.linked_accounts.find((account)=>account.type==='email');
+        const google=user.linked_accounts.find((account)=>account.type==='google_oauth');
+        send(response,200,{email:emailAccount?.address??google?.email??null,name:google?.name??null});
+      }
+    }catch(error){
+      send(response,error instanceof TooCostly?409:400,{error:`link claim refused: ${error.message}`});
+    }
+    return;
+  }
   // Public deployment readiness, never account data, credentials or a signing route.
   if(request.method==='GET'&&request.url==='/predictions/readiness'){
     try{send(response,200,await predictionAvailability());}
