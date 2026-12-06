@@ -192,8 +192,10 @@ async fn arc_costs(wallet: &str, link: bool, gift: u128) -> Option<(u128, u128)>
 }
 
 // A send Spendable can't cover with its costs: says what it comes to with them (the fee, any network
-// fee and a first send's gas fill) and the most that can be sent now, instead of only the balance.
+// fee and a first send's gas fill), what Spendable holds, and the most that can be sent now.
 struct Short<'a> {
+    // What they asked to send, in micros of `currency`.
+    amount: u128,
     cash: u128,
     trading: u128,
     // Cash on Arc, which moves into Spendable over CCTP.
@@ -204,8 +206,22 @@ struct Short<'a> {
     rate: u128,
 }
 impl Short<'_> {
-    // "Not enough" plus one fact: what's in Trading or on Arc, else the most they can send now.
-    fn error(&self, fees: Option<String>, most: Option<String>) -> ApiError {
+    // "Not enough in Spendable", what the send needs against what Spendable holds, then one fact:
+    // what's in Trading or on Arc, else the most they can send now. `fees` is in micros of `currency`.
+    // The app keys its buttons on "Not enough", "is in Trading." and "is on Arc.".
+    fn error(&self, fees: u128, most: Option<String>) -> ApiError {
+        let say = |micros: u128| markets::say_micros(micros, self.currency);
+        let have = say(self.cash.saturating_mul(self.rate) / 1_000_000);
+        let need = if fees > 0 {
+            format!(
+                "You need {} ({} plus {} in fees) and have {have}.",
+                say(self.amount.saturating_add(fees)),
+                say(self.amount),
+                say(fees)
+            )
+        } else {
+            format!("You need {} and have {have}.", say(self.amount))
+        };
         let after = match (most, self.trading) {
             (_, trading) if trading > 0 => format!(
                 " {} is in Trading.",
@@ -220,17 +236,13 @@ impl Short<'_> {
         };
         (
             StatusCode::CONFLICT,
-            match fees {
-                Some(fees) => format!("Not enough with fees ({fees}).{after}"),
-                None => format!("Not enough balance.{after}"),
-            },
+            format!("Not enough in Spendable. {need}{after}"),
         )
     }
     // A bank payout with Daya's `fee`: the largest that fits, costs re-checked.
     async fn bank(&self, state: &AppState, evm: &str, to: &str, fee: u128) -> ApiError {
         let naira = |units: u128| bank_network_naira(units, self.rate);
         let fee_ngn = fee + naira(self.network) + naira(self.gas);
-        let fees = (fee_ngn > 0).then(|| markets::say_micros(fee_ngn, "NGN"));
         let mut most = None;
         let mut room = self.cash.saturating_sub(self.network + self.gas);
         // Once more at the smaller amount: its network cost (or gas fill) may differ.
@@ -250,12 +262,13 @@ impl Short<'_> {
                 Err(_) => break,
             }
         }
-        self.error(fees, most)
+        self.error(fee_ngn, most)
     }
     // A friend or a link: `extra` is what the send carries on top (a link's claim fee).
     async fn send(&self, state: &AppState, evm: &str, to: &str, extra: u128) -> ApiError {
-        let fee_units = extra + self.network + self.gas;
-        let fees = (fee_units > 0).then(|| markets::say_money(fee_units, self.currency, self.rate));
+        let fees = (extra + self.network + self.gas)
+            .saturating_mul(self.rate)
+            .div_ceil(1_000_000);
         let mut most = None;
         let mut room = self.cash.saturating_sub(extra + self.network + self.gas);
         for _ in 0..2 {
@@ -1039,6 +1052,7 @@ pub(super) async fn send_quote(
         };
         let arc = app_balance::arc_cash(&wallet).await.unwrap_or(0);
         let short = Short {
+            amount,
             cash: base_cash,
             trading,
             arc,
@@ -1416,6 +1430,7 @@ mod tests {
     #[test]
     fn a_short_send_names_its_fees_and_the_most_that_fits() {
         let short = Short {
+            amount: 200_000_000,
             cash: 148_400,
             trading: 0,
             arc: 0,
@@ -1424,31 +1439,40 @@ mod tests {
             currency: "NGN",
             rate: 1_359_000_000,
         };
-        let (status, text) = short.error(Some("₦52.13".into()), Some("₦149.00".into()));
+        let (status, text) = short.error(52_130_000, Some("₦149.00".into()));
         assert_eq!(status, StatusCode::CONFLICT);
         assert_eq!(
             text,
-            "Not enough with fees (₦52.13). You can send up to ₦149.00."
+            "Not enough in Spendable. You need ₦252.13 (₦200.00 plus ₦52.13 in fees) and have ₦201.67. You can send up to ₦149.00."
         );
         // The app offers Add money on "Not enough", and Move from trading on "is in Trading".
-        let (_, none) = short.error(Some("₦52.13".into()), None);
-        assert_eq!(none, "Not enough with fees (₦52.13).");
+        let (_, none) = short.error(52_130_000, None);
+        assert_eq!(
+            none,
+            "Not enough in Spendable. You need ₦252.13 (₦200.00 plus ₦52.13 in fees) and have ₦201.67."
+        );
         let in_trading = Short {
             trading: 2_000_000,
             ..short
         };
-        let (_, text) = in_trading.error(Some("₦52.13".into()), Some("₦149.00".into()));
-        assert!(text.starts_with("Not enough with fees"));
-        let (_, plain) = short.error(None, None);
-        assert_eq!(plain, "Not enough balance.");
-        assert!(text.ends_with("is in Trading."));
+        let (_, text) = in_trading.error(52_130_000, Some("₦149.00".into()));
+        assert!(text.starts_with("Not enough in Spendable."));
+        assert!(text.ends_with("₦2,718.00 is in Trading."));
+        let (_, plain) = short.error(0, None);
+        assert_eq!(
+            plain,
+            "Not enough in Spendable. You need ₦200.00 and have ₦201.67."
+        );
         // Cash on Arc is named when Trading is empty: the app offers Move from Arc.
         let on_arc = Short {
             arc: 1_000_000,
             ..short
         };
-        let (_, text) = on_arc.error(None, Some("₦149.00".into()));
-        assert_eq!(text, "Not enough balance. ₦1,359.00 is on Arc.");
+        let (_, text) = on_arc.error(0, Some("₦149.00".into()));
+        assert_eq!(
+            text,
+            "Not enough in Spendable. You need ₦200.00 and have ₦201.67. ₦1,359.00 is on Arc."
+        );
     }
 
     #[test]
