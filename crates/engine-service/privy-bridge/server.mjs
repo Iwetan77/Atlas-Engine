@@ -8,7 +8,8 @@ import {createServer} from 'node:http';
 import {createHash, randomUUID} from 'node:crypto';
 import {PrivyClient} from '@privy-io/node';
 import {buildSale,finishSale,buildSuiTransfer,buildSuiTransferAll,finishSuiTransfer,quoteSwap, buildSuiSwap, finishSuiSwap, rawSignRequest, prepareSuiCashout, quoteSale, prepareSale, saleGasBudget} from './sui-swap.mjs';
-import {checkSignature, signable, signForEscrow} from './base-authorization.mjs';
+import {checkSignature, escrowKey, signable, signForEscrow} from './base-authorization.mjs';
+import {arcPayout, arcState, TooCostly} from './arc-escrow.mjs';
 import {agentFor, approveAction, approveTypedData, cancelAction, checkApproval, leverageAction, moveAction,
   orderAction, post as hlPost, signAsAgent, tpslAction} from './hyperliquid.mjs';
 import {prepareCashOut,finishCashOut} from './hyperliquid-cashout.mjs';
@@ -80,6 +81,7 @@ const server = createServer(async (request, response) => {
   const ensureWallet = request.method === 'POST' && request.url === '/wallet/ensure';
   const signAuthorization = request.method === 'POST' && request.url === '/evm/sign-authorization';
   const signEscrow = request.method === 'POST' && request.url === '/escrow/sign-authorization';
+  const arcEscrow = request.method === 'POST' && request.url === '/escrow/arc-payout';
   const hlRoute = request.method === 'POST' && request.url.startsWith('/hyperliquid/') ?
     request.url.slice('/hyperliquid/'.length) : null;
   const hyperliquid = ['agent', 'approve_prepare', 'approve', 'leverage', 'order', 'tpsl', 'cancel', 'move', 'cashout_prepare', 'cashout'].includes(hlRoute);
@@ -93,7 +95,7 @@ const server = createServer(async (request, response) => {
   const suiSwapCommit = request.method === 'POST' && request.url === '/sui/swap/commit';
   const suiCashoutPrepare = request.method === 'POST' && request.url === '/sui/cashout/prepare';
   const suiCashoutCommit = request.method === 'POST' && request.url === '/sui/cashout/commit';
-  if (!predictionRoute && !verifyOnly && !ensureWallet && !signAuthorization && !signEscrow && !hyperliquid && !suiQuote &&
+  if (!predictionRoute && !verifyOnly && !ensureWallet && !signAuthorization && !signEscrow && !arcEscrow && !hyperliquid && !suiQuote &&
       !suiBalanceRead && !suiSale && !refRoute && !suiCashoutPrepare && !suiCashoutCommit &&
       !suiSwapPrepare && !suiSwapCommit) {
     response.writeHead(404).end();
@@ -156,6 +158,20 @@ const server = createServer(async (request, response) => {
     }
     // Claiming an Atlas Link: the claimer is signed in, and the link's secret pays out its escrow,
     // only through a pinned receiver (base-authorization.mjs).
+    // A link held on Arc: its secret signs one transfer of the escrow's USDC (less its gas) to the
+    // signed-in person's own wallet, and nowhere else (arc-escrow.mjs). The engine sends it.
+    if (arcEscrow) {
+      try {
+        if (!evmWallet) throw new Error('wallet not ready');
+        const minimum = BigInt(/^(0|[1-9][0-9]{0,30})$/.test(String(input.minimum)) ? input.minimum : 'x');
+        const {address} = escrowKey(input.secret);
+        const paid = await arcPayout({secret: input.secret, to: evmWallet, minimum, ...await arcState(address)});
+        send(response, 200, {userId, escrow: paid.escrow, to: paid.to, amount: paid.amount.toString(), raw: paid.raw, hash: paid.hash});
+      } catch (error) {
+        send(response, error instanceof TooCostly ? 409 : 400, {error: `link payout refused: ${error.message}`});
+      }
+      return;
+    }
     if (signEscrow) {
       try {
         const signed = signForEscrow(input.typedData, input.secret);

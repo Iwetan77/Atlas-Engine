@@ -307,7 +307,8 @@ fn pockets(holdings: &[Held]) -> (u128, u128) {
             .map(|h| h.value_usdc)
             .sum::<u128>()
     };
-    (cash("base"), cash("solana"))
+    // Arc cash pays friends and links directly, so it's spendable too.
+    (cash("base") + cash("arc"), cash("solana"))
 }
 
 // Everything the user owns, read once for the balance and the profit and loss alike, so the two
@@ -1591,7 +1592,7 @@ mod tests {
     }
 
     #[test]
-    fn spendable_is_base_wallet_cash_and_trading_is_solana_wallet_cash() {
+    fn spendable_is_base_and_arc_wallet_cash_and_trading_is_solana_wallet_cash() {
         let holdings = [
             held("wallet", "base", "usdc", "cash", 0),
             held("wallet", "solana", "usdc", "cash", 0),
@@ -1599,10 +1600,10 @@ mod tests {
             // Counted in the balance, but neither can be spent or traded as it is.
             held("earn", "base", "usdc", "cash", 0),
             held("perps", "hyperliquid", "usdc", "cash", 0),
-            held("wallet", "arc", "usdc", "cash", 0),
             held("wallet", "solana", "bonk", "meme", 0),
+            held("wallet", "arc", "usdc", "cash", 0),
         ];
-        assert_eq!(pockets(&holdings), (2_000_000, 4_000_000));
+        assert_eq!(pockets(&holdings), (4_000_000, 4_000_000));
         assert_eq!(pockets(&[]), (0, 0));
     }
 
