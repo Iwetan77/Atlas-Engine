@@ -747,6 +747,25 @@ impl DayaState {
         ))
     }
 
+    // What a bank is paid from `usdc` units now: (naira, Daya's fee, the rate), naira in micros;
+    // None when that's under the smallest payout. An Atlas Link claimed to a bank shows this.
+    pub(super) async fn payout_from(
+        &self,
+        usdc: u128,
+    ) -> Result<Option<(u128, u128, u128)>, ApiError> {
+        if self.key.is_none() {
+            return Err(not_ready());
+        }
+        let (rate, fees) = tokio::try_join!(self.rate("SELL"), self.fees())?;
+        Ok(largest_payout(
+            usdc,
+            rate.ngn_per_usdc,
+            &fees,
+            fees.payout_min.max(rate.min_ngn),
+        )
+        .map(|get| (get, fees.payout(get), rate.ngn_per_usdc)))
+    }
+
     // Opens the one-time USDC address that pays the bank, on the chain the cash is sent from.
     // Refused when Daya's rate dropped at all since the quote, so the bank gets exactly what it showed.
     pub(super) async fn open_payout(
@@ -1069,6 +1088,19 @@ pub(super) struct Payout {
     account_name: String,
     bank_name: String,
     ngn_per_usdc: u128,
+}
+impl Payout {
+    // The rate the bank's amount was shown at: opening the payout is refused if Daya's drops below it.
+    pub(super) fn shown_at(mut self, ngn_per_usdc: u128) -> Self {
+        self.ngn_per_usdc = ngn_per_usdc;
+        self
+    }
+    pub(super) fn holder(&self) -> &str {
+        &self.account_name
+    }
+    pub(super) fn bank(&self) -> &str {
+        &self.bank_name
+    }
 }
 // Webhooks and polls share a lock so an older observation cannot race a completion.
 async fn apply(state: &AppState, deposit: &Value) -> Result<(), ApiError> {

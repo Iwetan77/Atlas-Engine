@@ -603,6 +603,22 @@ impl SocialState {
             .map(|r| (r.user_id, r.handle, r.evm_wallet)))
     }
 
+    // An @handle's Base wallet and name, for claiming an Atlas Link to it: (handle, wallet, name).
+    pub(super) async fn link_recipient(
+        &self,
+        handle: &str,
+    ) -> Result<Option<(String, String, Option<String>)>, ApiError> {
+        let handle = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        if handle.is_empty() || handle.len() > 40 {
+            return Ok(None);
+        }
+        Ok(self
+            .find_handle(&handle)
+            .await?
+            .filter(|r| !r.evm_wallet.is_empty())
+            .map(|r| (r.handle, r.evm_wallet, r.display_name)))
+    }
+
     async fn find_handle(&self, handle: &str) -> Result<Option<HandleRecord>, ApiError> {
         if let Some(pg) = &self.postgres {
             let row = pg.query_opt("SELECT user_id, handle, display_name, evm_wallet, solana_wallet FROM atlas_handles WHERE handle=$1", &[&handle]).await.map_err(internal)?;

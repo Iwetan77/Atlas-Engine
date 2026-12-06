@@ -252,6 +252,7 @@ pub(super) async fn get(
         .get(&id)
         .await?
         .ok_or((StatusCode::NOT_FOUND, "no such link".into()))?;
+    let link = follow_page_claim(&state, link).await;
     let rate = app_balance::fx_rate(&link.currency).await?;
     // The amount in the sender's currency at today's rate (micros), to the cent.
     let micros = link.amount_units.saturating_mul(rate) / 1_000_000;
@@ -701,6 +702,490 @@ pub(super) async fn status(
     }))
 }
 
+// Claiming without signing in: whoever holds the link sends it to a Nigerian bank account or an
+// Atlas @handle from the claim page. Every call carries the link's secret, checked against the
+// escrow it controls, and each link answers a limited number of lookups (bank names reach Daya).
+// A bank claim pays Daya's one-time USDC address through Relay, opened for the sender's Daya
+// customer, exactly as a bank send from Spendable does; Daya pays the bank in naira. Links held on
+// Arc go to an @handle (Daya takes USDC on Base).
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub(super) enum ClaimTo {
+    Bank {
+        #[serde(rename = "bankCode")]
+        bank_code: String,
+        #[serde(rename = "accountNumber")]
+        account_number: String,
+    },
+    Atlas {
+        handle: String,
+    },
+}
+
+#[derive(Deserialize)]
+pub(super) struct SecretBody {
+    secret: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct LinkGuessBody {
+    secret: String,
+    account_number: String,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ClaimToBody {
+    secret: String,
+    to: ClaimTo,
+}
+
+const WRONG_SECRET: &str = "This link is incomplete or wrong. Ask the sender to share it again.";
+const ARC_BANK: &str = "This link can be claimed to an Atlas @handle.";
+const LOOKUPS_PER_WINDOW: u32 = 40;
+const LOOKUP_WINDOW: std::time::Duration = std::time::Duration::from_secs(600);
+
+fn count_lookup(escrow: &str) -> Result<(), ApiError> {
+    static LOOKUPS: std::sync::OnceLock<Mutex<HashMap<String, (std::time::Instant, u32)>>> =
+        std::sync::OnceLock::new();
+    let mut held = LOOKUPS
+        .get_or_init(Default::default)
+        .lock()
+        .map_err(internal)?;
+    let now = std::time::Instant::now();
+    held.retain(|_, (at, _)| now.duration_since(*at) < LOOKUP_WINDOW);
+    let entry = held.entry(escrow.to_string()).or_insert((now, 0));
+    entry.1 += 1;
+    if entry.1 > LOOKUPS_PER_WINDOW {
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many tries. Wait a few minutes and try again.".into(),
+        ));
+    }
+    Ok(())
+}
+
+// The bridge's loopback-only link routes.
+async fn bridge(
+    state: &AppState,
+    path: &str,
+    body: &Value,
+) -> Result<(StatusCode, Value), ApiError> {
+    let unavailable = || {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Claiming isn't available right now. Try again shortly.".to_string(),
+        )
+    };
+    let AuthMode::Privy { bridge_url, http } = &state.auth else {
+        return Err(unavailable());
+    };
+    let response = http
+        .post(format!("{bridge_url}{path}"))
+        .json(body)
+        .send()
+        .await
+        .map_err(|_| unavailable())?;
+    let status = response.status();
+    Ok((status, response.json().await.unwrap_or(Value::Null)))
+}
+
+// The link, still open, and the secret really its escrow's key.
+async fn open_link(state: &AppState, id: &str, secret: &str) -> Result<Link, ApiError> {
+    let link = state
+        .links
+        .get(id)
+        .await?
+        .ok_or((StatusCode::NOT_FOUND, "no such link".into()))?;
+    match public_state(&link, now_ms()) {
+        "open" => {}
+        "expired" => {
+            return Err(conflict(
+                "This link expired. The sender can take the money back.",
+            ))
+        }
+        "cancelled" => return Err(conflict("The sender took this link back.")),
+        _ => return Err(conflict("This link has already been claimed.")),
+    }
+    count_lookup(&link.escrow)?;
+    let (status, body) = bridge(
+        state,
+        "/internal/escrow/address",
+        &json!({"secret": secret}),
+    )
+    .await?;
+    let owns = status.is_success()
+        && body["address"]
+            .as_str()
+            .is_some_and(|a| a.eq_ignore_ascii_case(&link.escrow));
+    if !owns {
+        return Err((StatusCode::FORBIDDEN, WRONG_SECRET.into()));
+    }
+    Ok(link)
+}
+
+enum Target {
+    Bank(daya::Payout),
+    Atlas {
+        handle: String,
+        wallet: String,
+        name: Option<String>,
+    },
+}
+
+async fn target(state: &AppState, to: &ClaimTo) -> Result<Target, ApiError> {
+    match to {
+        ClaimTo::Bank {
+            bank_code,
+            account_number,
+        } => match state.daya.payout_to(bank_code, account_number).await {
+            Ok(payout) => Ok(Target::Bank(payout)),
+            Err((StatusCode::NOT_FOUND, _)) => Err((
+                StatusCode::NOT_FOUND,
+                "No account with that number at this bank.".into(),
+            )),
+            Err(error) => Err(error),
+        },
+        ClaimTo::Atlas { handle } => state
+            .social
+            .link_recipient(handle)
+            .await?
+            .map(|(handle, wallet, name)| Target::Atlas {
+                handle,
+                wallet,
+                name,
+            })
+            .ok_or((
+                StatusCode::NOT_FOUND,
+                "No Atlas account has that @handle.".into(),
+            )),
+    }
+}
+
+fn decimal(micros: u128) -> String {
+    format!("{}.{:02}", micros / 1_000_000, micros % 1_000_000 / 10_000)
+}
+
+// What the bank gets for the gift at Daya's rate now, and Daya's fee: (naira, fee, rate). The
+// unspent claim reserve arrives too, so the bank gets at least this.
+async fn bank_amount(state: &AppState, link: &Link) -> Result<(u128, u128, u128), ApiError> {
+    state
+        .daya
+        .payout_from(link.amount_units)
+        .await?
+        .ok_or_else(|| {
+            conflict("This link is under the smallest bank payout. Claim it to an @handle instead.")
+        })
+}
+
+// POST /v1/cashlinks/{id}/banks { secret } → { banks }
+pub(super) async fn link_banks(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<SecretBody>,
+) -> Result<Json<Value>, ApiError> {
+    open_link(&state, &id, &body.secret).await?;
+    Ok(Json(json!({"banks": *state.daya.banks().await?})))
+}
+
+// POST /v1/cashlinks/{id}/guess { secret, accountNumber } → { banks: [{ code, name, logo, accountName }] }
+pub(super) async fn link_guess(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<LinkGuessBody>,
+) -> Result<Json<Value>, ApiError> {
+    open_link(&state, &id, &body.secret).await?;
+    Ok(Json(
+        json!({"banks": state.daya.guess_banks(&body.account_number).await?}),
+    ))
+}
+
+// POST /v1/cashlinks/{id}/quote { secret, to } → who it goes to and what they get.
+pub(super) async fn quote_to(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ClaimToBody>,
+) -> Result<Json<Value>, ApiError> {
+    let link = open_link(&state, &id, &body.secret).await?;
+    Ok(Json(match target(&state, &body.to).await? {
+        Target::Bank(payout) => {
+            if link.chain == "arc" {
+                return Err(conflict(ARC_BANK));
+            }
+            let (get, fee, _) = bank_amount(&state, &link).await?;
+            json!({
+                "to":{"type":"bank","name":payout.holder(),"bank":payout.bank(),"label":payout.label},
+                "get":{"amount":decimal(get),"currency":"NGN"},
+                "fee":{"amount":decimal(fee),"currency":"NGN"}
+            })
+        }
+        Target::Atlas { handle, name, .. } => {
+            let rate = app_balance::fx_rate(&link.currency).await?;
+            json!({
+                "to":{"type":"atlas","name":name,"handle":handle,"label":format!("@{handle}")},
+                "get":{"amount":decimal(link.amount_units.saturating_mul(rate) / 1_000_000),
+                    "currency":link.currency},
+                "fee":null
+            })
+        }
+    }))
+}
+
+// POST /v1/cashlinks/{id}/claim-to { secret, to } → { state: "processing", label }
+pub(super) async fn claim_to(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(body): Json<ClaimToBody>,
+) -> Result<Json<Value>, ApiError> {
+    let link = open_link(&state, &id, &body.secret).await?;
+    let target = target(&state, &body.to).await?;
+    let label = match &target {
+        Target::Bank(payout) => payout.label.clone(),
+        Target::Atlas { handle, .. } => format!("@{handle}"),
+    };
+    let claimer = match &target {
+        Target::Bank(_) => format!("bank:{label}"),
+        Target::Atlas { handle, .. } => format!("handle:{handle}"),
+    };
+    let reopen = |claiming: Link, why: String| {
+        let state = state.clone();
+        let link = link.clone();
+        async move {
+            eprintln!("link {}: claim stopped: {why}", link.escrow);
+            let mut open = link;
+            open.state = "open".into();
+            let _ = state.links.transition(&claiming, &open).await;
+        }
+    };
+    if link.chain == "arc" {
+        let Target::Atlas { wallet, .. } = &target else {
+            return Err(conflict(ARC_BANK));
+        };
+        if app_balance::arc_cash(&link.escrow).await? == 0 {
+            return Err(conflict(
+                "The money for this link is still on its way. Try again in a minute.",
+            ));
+        }
+        let mut claiming = link.clone();
+        claiming.state = "claiming".into();
+        claiming.claim_started_ms = now_ms();
+        claiming.request_id = None;
+        claiming.claimer = Some(claimer);
+        claiming.settled = false;
+        if !state.links.transition(&link, &claiming).await? {
+            return Err(conflict("This link is already being claimed."));
+        }
+        let (status, paid) = bridge(
+            &state,
+            "/internal/escrow/arc-payout",
+            &json!({"secret":body.secret,"to":wallet,"minimum":link.amount_units.to_string()}),
+        )
+        .await?;
+        let signed = (
+            paid["to"].as_str(),
+            paid["raw"].as_str(),
+            paid["hash"].as_str(),
+        );
+        let (Some(to), Some(raw), Some(hash)) = signed else {
+            reopen(claiming, format!("arc payout refused: {}", paid["error"])).await;
+            return Err(if status == StatusCode::CONFLICT {
+                conflict(
+                    "Claiming costs too much right now. Your gift hasn't moved; try again later.",
+                )
+            } else {
+                (StatusCode::FORBIDDEN, WRONG_SECRET.into())
+            });
+        };
+        if !status.is_success()
+            || !to.eq_ignore_ascii_case(wallet)
+            || hash.len() != 66
+            || !raw.starts_with("0x")
+        {
+            reopen(claiming, "arc payout malformed".into()).await;
+            return Err((StatusCode::FORBIDDEN, WRONG_SECRET.into()));
+        }
+        let mut sent = claiming.clone();
+        sent.request_id = Some(hash.to_string());
+        if !state.links.transition(&claiming, &sent).await? {
+            return Err(conflict("This link is already being claimed."));
+        }
+        if let Err((_, error)) = markets::arc_broadcast(raw).await {
+            eprintln!("link {}: arc claim send unresolved: {error}", link.escrow);
+        } else {
+            let mut done = sent.clone();
+            done.state = "claimed".into();
+            state.links.transition(&sent, &done).await?;
+        }
+        return Ok(Json(json!({"state":"processing","label":label})));
+    }
+    let held = state
+        .markets
+        .base
+        .balance_of(engine_execution::swaps::uniswap::BASE_USDC, &link.escrow)
+        .await
+        .map_err(internal)?;
+    if held == 0 {
+        return Err(conflict(
+            "The money for this link is still on its way. Try again in a minute.",
+        ));
+    }
+    // A bank: Daya's one-time address, opened for the sender's Daya customer at the rate now.
+    let (to, bank) = match target {
+        Target::Atlas { wallet, .. } => (wallet, None),
+        Target::Bank(payout) => {
+            let (_, _, rate) = bank_amount(&state, &link).await?;
+            let (status, contact) = bridge(
+                &state,
+                "/internal/user/contact",
+                &json!({"userId": link.owner}),
+            )
+            .await?;
+            if !status.is_success() {
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "Bank claims aren't available right now. Try again shortly.".into(),
+                ));
+            }
+            let sender = app_balance::VerifiedWallets {
+                user_id: link.owner.clone(),
+                evm_wallet: None,
+                solana_wallet: None,
+                email: contact["email"].as_str().map(str::to_string),
+                name: contact["name"].as_str().map(str::to_string),
+            };
+            let (bank_code, account_number) = match &body.to {
+                ClaimTo::Bank {
+                    bank_code,
+                    account_number,
+                } => (bank_code.as_str(), account_number.as_str()),
+                ClaimTo::Atlas { .. } => ("", ""),
+            };
+            let key = Sha256::digest(format!("{}:{bank_code}:{account_number}", link.escrow));
+            let key = format!(
+                "atlas-link-{}",
+                key.iter()
+                    .take(16)
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>()
+            );
+            let (account, address, expires) = state
+                .daya
+                .open_payout(&sender, &payout.shown_at(rate), "BASE", &key)
+                .await?;
+            (address, Some((account, expires)))
+        }
+    };
+    let quote = tokio::time::timeout(
+        std::time::Duration::from_secs(6),
+        state.relay_link.base_to_base_all(&link.escrow, &to, held),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok);
+    let payout = cheapest_payout(link.amount_units, held, quote, None)?;
+    let mut claiming = link.clone();
+    claiming.state = "claiming".into();
+    claiming.claim_started_ms = now_ms();
+    claiming.request_id = Some(payout.request_id.clone());
+    claiming.claimer = Some(claimer);
+    claiming.settled = false;
+    if !state.links.transition(&link, &claiming).await? {
+        return Err(conflict("This link is already being claimed."));
+    }
+    // Daya's updates must reach the sender's records before any money moves to its address.
+    if let Some((account, expires)) = &bank {
+        if let Err(error) = state
+            .daya
+            .record_payout(
+                &link.owner,
+                account,
+                &format!("cashlink-{}", link.escrow),
+                payout.amount_out_units,
+                *expires,
+            )
+            .await
+        {
+            reopen(claiming, format!("payout not recorded: {}", error.1)).await;
+            return Err(error);
+        }
+    }
+    let (status, signed) = bridge(
+        &state,
+        "/internal/escrow/sign",
+        &json!({"secret":body.secret,"typedData":payout.typed_data}),
+    )
+    .await?;
+    let signature = signed["signature"]
+        .as_str()
+        .filter(|s| status.is_success() && s.len() == 132 && s.starts_with("0x"));
+    let Some(signature) = signature else {
+        reopen(claiming, format!("not signed: {}", signed["error"])).await;
+        return Err((StatusCode::FORBIDDEN, WRONG_SECRET.into()));
+    };
+    if let Err(error) = state
+        .relay_link
+        .submit(&payout.request_id, &payout.api, signature)
+        .await
+    {
+        // Relay may have taken it before the connection broke: its request stays the record.
+        eprintln!(
+            "link {}: payout acknowledgement unavailable: {error}",
+            link.escrow
+        );
+        return Ok(Json(json!({"state":"processing","label":label})));
+    }
+    let mut done = claiming.clone();
+    done.state = "claimed".into();
+    state.links.transition(&claiming, &done).await?;
+    Ok(Json(json!({"state":"processing","label":label})))
+}
+
+// A link claimed from the page (to a bank or an @handle) has no signed-in claimer to ask after it:
+// reading the link checks its payout, so the page sees it land (or reopen if it failed).
+async fn follow_page_claim(state: &AppState, link: Link) -> Link {
+    let page_claim = link
+        .claimer
+        .as_deref()
+        .is_some_and(|c| c.starts_with("bank:") || c.starts_with("handle:"));
+    let Some(request) = link
+        .request_id
+        .clone()
+        .filter(|_| page_claim && !link.settled)
+    else {
+        return link;
+    };
+    if link.state != "claimed" && link.state != "claiming" {
+        return link;
+    }
+    let landed = if link.chain == "arc" {
+        markets::arc_tx_landed(&request).await.ok().flatten()
+    } else {
+        match state.relay_link.state(&request).await {
+            Ok(engine_execution::layerswap::SwapState::Completed) => Some(true),
+            Ok(engine_execution::layerswap::SwapState::Failed(_)) => Some(false),
+            _ => None,
+        }
+    };
+    let mut next = link.clone();
+    match landed {
+        Some(true) => {
+            next.state = "claimed".into();
+            next.settled = true;
+        }
+        Some(false) => {
+            next.state = "open".into();
+            next.request_id = None;
+            next.claimer = None;
+        }
+        None => return link,
+    }
+    match state.links.transition(&link, &next).await {
+        Ok(true) => next,
+        _ => link,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -804,6 +1289,41 @@ mod tests {
         assert_eq!(claim_reserve(90_000), CLAIM_FEE_UNITS);
         // A quote with no fee in it is not a price: carry the cap.
         assert_eq!(claim_reserve(0), CLAIM_FEE_UNITS);
+    }
+
+    #[test]
+    fn a_page_claim_names_a_bank_or_a_handle() {
+        let bank: ClaimToBody = serde_json::from_str(
+            r#"{"secret":"0x1","to":{"type":"bank","bankCode":"999992","accountNumber":"9033935622"}}"#,
+        )
+        .unwrap();
+        assert!(
+            matches!(bank.to, ClaimTo::Bank { ref account_number, .. } if account_number == "9033935622")
+        );
+        let atlas: ClaimToBody =
+            serde_json::from_str(r#"{"secret":"0x1","to":{"type":"atlas","handle":"@ade"}}"#)
+                .unwrap();
+        assert!(matches!(atlas.to, ClaimTo::Atlas { ref handle } if handle == "@ade"));
+        assert!(
+            serde_json::from_str::<ClaimToBody>(r#"{"secret":"0x1","to":{"type":"card"}}"#)
+                .is_err()
+        );
+        assert_eq!(decimal(70_138_490_000), "70138.49");
+        assert_eq!(decimal(5_000_000), "5.00");
+    }
+
+    #[test]
+    fn a_link_answers_a_limited_number_of_lookups() {
+        let escrow = "0x2222222222222222222222222222222222222222";
+        for _ in 0..LOOKUPS_PER_WINDOW {
+            assert!(count_lookup(escrow).is_ok());
+        }
+        assert_eq!(
+            count_lookup(escrow).unwrap_err().0,
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        // Another link has its own count.
+        assert!(count_lookup("0x3333333333333333333333333333333333333333").is_ok());
     }
 
     #[test]
