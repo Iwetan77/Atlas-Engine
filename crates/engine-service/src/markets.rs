@@ -5608,6 +5608,9 @@ pub(super) async fn signed(
     if intent_id.starts_with("hl-") {
         return hl::signed(state, intent_id, headers, body).await;
     }
+    if intent_id.starts_with("blend-") {
+        return blend::signed(state, headers, intent_id, body).await;
+    }
     let user = app_balance::verified_wallets(&state, &headers).await?;
     let current = state
         .markets
@@ -6147,6 +6150,9 @@ pub(super) async fn intent_status(
     if intent_id.starts_with("hl-") {
         return hl::status(state, intent_id, headers).await;
     }
+    if intent_id.starts_with("blend-") {
+        return blend::status(state, headers, intent_id).await;
+    }
     if intent_id.starts_with("cashlink-") {
         return cashlinks::status(state, headers, intent_id).await;
     }
@@ -6513,6 +6519,9 @@ pub(super) async fn next_transactions(
     }
     if intent_id.starts_with("hl-") {
         return hl::next(state, intent_id, headers).await;
+    }
+    if intent_id.starts_with("blend-") {
+        return blend::next(state, headers, intent_id).await;
     }
     let user = app_balance::verified_wallets(&state, &headers).await?;
     let mut intent = state

@@ -188,7 +188,7 @@ fn word_address(address: &str) -> String {
 fn word_units(units: u128) -> String {
     format!("{units:064x}")
 }
-fn usdc(units: u128) -> String {
+pub(super) fn usdc(units: u128) -> String {
     format!("{}.{:06}", units / 1_000_000, units % 1_000_000)
 }
 
@@ -566,7 +566,7 @@ fn lend_about(lend: &Lend) -> String {
     }
 }
 
-fn money(units: u128, currency: &str, rate: u128) -> Value {
+pub(super) fn money(units: u128, currency: &str, rate: u128) -> Value {
     let value = units.saturating_mul(rate) / 1_000_000;
     json!({"amount":usdc(value),"currency":currency})
 }
@@ -601,13 +601,18 @@ pub(super) async fn options(
     app_balance::verified_wallets(&state, &headers).await?;
     currency_of(q.currency)?;
     // One venue being down doesn't hide the others; all down is an error.
-    let (aave, lend, jito, morpho) = tokio::join!(
+    let (aave, lend, jito, morpho, stellar) = tokio::join!(
         usdc_apy(&state),
         jupiter_lend(&state),
         jito_market(&state),
-        morpho_vaults(&state)
+        morpho_vaults(&state),
+        blend::option(&state, &headers)
     );
     let mut options: Vec<(f64, Value)> = Vec::new();
+    match stellar {
+        Ok(option) => options.push(option),
+        Err((_, error)) => eprintln!("Blend rate unavailable: {error}"),
+    }
     if let Ok(apy) = aave {
         options.push((apy, json!({
             "optionId":OPTION_ID,"name":"USDC savings","venue":"Aave","chain":"base","asset":"USDC",
@@ -710,6 +715,11 @@ pub(super) async fn positions(
                 "value":money(units,&currency,rate),"apyPct":format!("{:.2}",market.apy)}));
         }
     }
+    match blend::position(&state, &headers, &user.user_id, &currency, rate).await {
+        Ok(Some(position)) => positions.push(position),
+        Ok(None) => {}
+        Err((_, error)) => eprintln!("Blend savings unavailable: {error}"),
+    }
     Ok(Json(json!({"positions":positions})))
 }
 
@@ -718,6 +728,9 @@ pub(super) async fn quote(
     headers: HeaderMap,
     Json(req): Json<QuoteRequest>,
 ) -> Result<Json<Value>, ApiError> {
+    if req.option_id == blend::OPTION_ID {
+        return stellar_quote(&state, &headers, req).await;
+    }
     let share_mint = LEND_MARKETS
         .iter()
         .find(|(_, id)| *id == req.option_id)
@@ -873,12 +886,52 @@ pub(super) async fn quote(
     })))
 }
 
+// Savings on Stellar (blend.rs): paid from Spendable, quoted in the same shape as the rest.
+async fn stellar_quote(
+    state: &AppState,
+    headers: &HeaderMap,
+    req: QuoteRequest,
+) -> Result<Json<Value>, ApiError> {
+    let user = app_balance::verified_wallets(state, headers).await?;
+    let evm = user.evm_wallet.filter(|w| !w.is_empty()).ok_or((
+        StatusCode::CONFLICT,
+        "Privy Ethereum wallet is not ready".into(),
+    ))?;
+    let deposit = match req.action.as_str() {
+        "deposit" => true,
+        "withdraw" => false,
+        _ => return Err(bad("action must be deposit or withdraw")),
+    };
+    let currency = currency_of(Some(req.amount.currency.clone()))?;
+    let rate = app_balance::fx_rate(&currency).await?;
+    let units = markets::parse_micros(&req.amount.amount)?.saturating_mul(1_000_000) / rate;
+    markets::check_limits(units, &currency, rate)?;
+    let solana = user.solana_wallet.filter(|w| !w.is_empty());
+    Ok(Json(
+        blend::quote(
+            state,
+            headers,
+            user.user_id,
+            evm,
+            solana,
+            deposit,
+            units,
+            currency,
+            rate,
+        )
+        .await?,
+    ))
+}
+
 async fn execute_inner(
     State(state): State<AppState>,
     Path(quote_id): Path<String>,
     headers: HeaderMap,
     Json(_): Json<Value>,
 ) -> Result<Json<Value>, ApiError> {
+    if blend::is_quote(&quote_id) {
+        return blend::execute(&state, &headers, &quote_id).await;
+    }
     let quote = state
         .earn
         .quotes
@@ -1278,9 +1331,21 @@ pub(super) async fn execute(
         .get(&quote_id)
         .cloned();
 
-    let plan = execute_inner(State(state.clone()), Path(quote_id), headers, Json(body)).await?;
+    let stellar_units = blend::quoted_units(&state, &quote_id);
+    let plan = execute_inner(
+        State(state.clone()),
+        Path(quote_id.clone()),
+        headers,
+        Json(body),
+    )
+    .await?;
     let mut receipt = transactions::Receipt::plan(&owner, &plan.0);
 
+    if blend::is_quote(&quote_id) {
+        receipt.symbol = "Blend".into();
+        receipt.icon_url = Some(blend::ICON.into());
+        receipt.usdc_units = stellar_units.map(|u| u.to_string());
+    }
     if let Some(q) = quote {
         let (symbol, icon) = if q.share_mint.is_some() {
             ("Jupiter Lend", JUPITER_ICON)

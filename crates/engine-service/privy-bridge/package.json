@@ -11,6 +11,7 @@
     "@noble/curves": "1.9.7",
     "@noble/hashes": "1.8.0",
     "@privy-io/node": "0.22.0",
+    "@stellar/stellar-base": "15.0.0",
     "viem": "2.56.0",
     "web-push": "3.6.7"
   },

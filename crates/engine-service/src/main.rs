@@ -4,6 +4,7 @@
 mod app_balance;
 mod asset_share;
 mod asset_stats;
+mod blend;
 mod cashlinks;
 mod celo;
 mod comments;
@@ -69,6 +70,7 @@ struct AppState {
     asset_shares: asset_share::ShareState,
     hl: hl::HlState,
     earn: earn::EarnState,
+    blend: blend::BlendState,
     social: social::SocialState,
     trades: positions::TradeBook,
     history: transactions::HistoryStore,
@@ -148,6 +150,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         asset_shares,
         hl: hl::HlState::new().await?,
         earn: earn::EarnState::default(),
+        blend: blend::BlendState::new().await?,
         social: social::SocialState::new().await?,
         trades: positions::TradeBook::new().await?,
         history: transactions::HistoryStore::new().await?,
@@ -425,6 +428,7 @@ fn keep_memory_in_check(state: AppState) {
                 state.social.sweep(),
                 state.hl.sweep(),
                 state.earn.sweep(),
+                state.blend.sweep(),
             ]
             .concat();
             let Some(m) = memory() else { continue };
