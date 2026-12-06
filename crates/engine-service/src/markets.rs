@@ -3459,8 +3459,18 @@ static CCTP: std::sync::LazyLock<Option<engine_execution::cctp::CctpClient>> =
     std::sync::LazyLock::new(|| engine_execution::cctp::CctpClient::new().ok());
 
 async fn arc_rpc(method: &str, params: Value) -> Result<Value, ApiError> {
+    chain_rpc("arc", method, params).await
+}
+
+// A JSON-RPC call on Arc or Celo (Celo's public node refuses requests without a user agent).
+async fn chain_rpc(chain: &str, method: &str, params: Value) -> Result<Value, ApiError> {
+    let url = match chain {
+        "celo" => env_url("ATLAS_CELO_RPC_URL", "https://forno.celo.org"),
+        _ => env_url("ATLAS_ARC_RPC_URL", "https://rpc.mainnet.arc.io"),
+    };
     let body: Value = reqwest::Client::new()
-        .post(env_url("ATLAS_ARC_RPC_URL", "https://rpc.mainnet.arc.io"))
+        .post(url)
+        .header(reqwest::header::USER_AGENT, "atlas-engine")
         .timeout(Duration::from_secs(8))
         .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
         .send()
@@ -3471,7 +3481,7 @@ async fn arc_rpc(method: &str, params: Value) -> Result<Value, ApiError> {
         .map_err(unavailable)?;
     body.get("result")
         .cloned()
-        .ok_or_else(|| unavailable("Arc RPC omitted result"))
+        .ok_or_else(|| unavailable(format!("{chain} RPC omitted result")))
 }
 
 /// What moving `land` from Arc to Base costs: Circle's fee (burned on top) and the Arc gas the
@@ -3494,6 +3504,23 @@ pub(super) async fn arc_move_cost(land: u128) -> Result<(u128, u128), ApiError> 
         .and_then(|p| u128::from_str_radix(p.trim_start_matches("0x"), 16).ok())
         .ok_or_else(|| unavailable("Arc gas price"))?;
     Ok((fee, arc_gas_units(wei)))
+}
+
+// The newest `count` deposits to a Relay address: all paid out (true), one sent back (false), or
+// still going (None).
+fn celo_deposits(body: &Value, count: usize) -> Option<bool> {
+    let requests = body["requests"].as_array()?;
+    let newest = requests.iter().take(count).collect::<Vec<_>>();
+    let states = newest
+        .iter()
+        .map(|r| r["status"].as_str().unwrap_or_default());
+    if states
+        .clone()
+        .any(|s| matches!(s, "failure" | "refund" | "refunded"))
+    {
+        return Some(false);
+    }
+    (newest.len() == count && states.clone().all(|s| s == "success")).then_some(true)
 }
 
 // Arc's gas coin is USDC counted in 18 decimals; cash counts 6. Never under a fifth of a cent.
@@ -3528,8 +3555,39 @@ pub(super) async fn plan_arc_move(
     Ok((intent_id, steps))
 }
 
-// Both Arc transactions must be the planned ones from this wallet and succeed; then Circle says
-// when the mint on Base is done.
+// Everything held on Celo moving into Spendable: the wallet sends `steps` (each paying its own gas
+// in the coin it moves) and Relay lands what reaches `deposit` on Base. Status follows Relay's
+// `deposits` requests at that address.
+pub(super) async fn plan_celo_move(
+    state: &AppState,
+    owner: String,
+    evm: String,
+    deposit: &str,
+    deposits: usize,
+    steps: Vec<(engine_execution::celo::Tx, Value)>,
+) -> Result<(String, Vec<Value>), ApiError> {
+    let txs = steps
+        .iter()
+        .map(|(tx, _)| (tx.to.clone(), tx.data.clone()))
+        .collect();
+    let intent_id = state
+        .markets
+        .register_txs(owner, evm, "celo", txs, false)
+        .await?;
+    let current = state
+        .markets
+        .get_intent(&intent_id)
+        .await?
+        .ok_or_else(|| unavailable("move not saved"))?;
+    let mut updated = current.clone();
+    updated.request_id = Some(format!("{}:{deposits}", deposit.to_ascii_lowercase()));
+    state.markets.save_intent(&intent_id, &updated).await?;
+    Ok((intent_id, steps.into_iter().map(|(_, step)| step).collect()))
+}
+
+// Every Arc or Celo transaction must be the planned one from this wallet and succeed. Then, for a
+// move from Arc, Circle says when the mint on Base is done; for a move from Celo, Relay says when
+// the deposit address has paid out on Base.
 async fn arc_status(
     state: &AppState,
     intent_id: &str,
@@ -3540,7 +3598,7 @@ async fn arc_status(
     }
     let mut status = current.status.clone();
     for (index, hash) in status.tx_ids.iter().enumerate() {
-        let tx = arc_rpc("eth_getTransactionByHash", json!([hash])).await?;
+        let tx = chain_rpc(&current.chain, "eth_getTransactionByHash", json!([hash])).await?;
         if tx.is_null() {
             return Ok(status);
         }
@@ -3560,17 +3618,41 @@ async fn arc_status(
             status.error = Some("reported transaction does not match the signed plan".into());
             break;
         }
-        let receipt = arc_rpc("eth_getTransactionReceipt", json!([hash])).await?;
+        let receipt = chain_rpc(&current.chain, "eth_getTransactionReceipt", json!([hash])).await?;
         if receipt.is_null() {
             return Ok(status);
         }
         if receipt["status"].as_str() != Some("0x1") {
             status.state = "failed".into();
-            status.error = Some("The move didn't go through. Your cash is still on Arc.".into());
+            status.error = Some(format!(
+                "The move didn't go through. Your cash is still on {}.",
+                if current.chain == "celo" {
+                    "Celo"
+                } else {
+                    "Arc"
+                }
+            ));
             break;
         }
     }
-    if status.state == "pending" {
+    if status.state == "pending" && current.chain == "celo" {
+        // "{deposit address}:{deposits}": each coin moved is its own deposit to the address.
+        let planned = current.request_id.clone().unwrap_or_default();
+        let (deposit, count) = planned.split_once(':').unwrap_or((planned.as_str(), "1"));
+        let count: usize = count.parse().unwrap_or(1);
+        let Ok(body) = state.relay_link.deposit_requests(deposit).await else {
+            return Ok(status);
+        };
+        match celo_deposits(&body, count) {
+            Some(true) => status.state = "filled".into(),
+            Some(false) => {
+                status.state = "failed".into();
+                status.error =
+                    Some("Relay sent it back to your Celo wallet as USDC. Try again.".into());
+            }
+            None => return Ok(status),
+        }
+    } else if status.state == "pending" {
         let burn = status.tx_ids.last().cloned().unwrap_or_default();
         let cctp = CCTP
             .as_ref()
@@ -5731,7 +5813,7 @@ pub(super) async fn signed(
         state.markets.save_intent(&intent_id, &updated).await?;
         return Ok(Json(updated.status));
     }
-    if current.chain == "base" || current.chain == "arc" {
+    if matches!(current.chain.as_str(), "base" | "arc" | "celo") {
         if !body.signed.is_empty()
             || body.sent.len() != current.expected.len()
             || body
@@ -5997,7 +6079,7 @@ pub(super) async fn intent_status(
             "intent belongs to another user".into(),
         ));
     }
-    if current.chain == "arc" {
+    if current.chain == "arc" || current.chain == "celo" {
         return arc_status(&state, &intent_id, current).await.map(Json);
     }
     if current.status.state == "pending" && current.status.stage == "fund" {

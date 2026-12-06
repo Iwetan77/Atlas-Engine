@@ -5,6 +5,7 @@ mod app_balance;
 mod asset_share;
 mod asset_stats;
 mod cashlinks;
+mod celo;
 mod comments;
 mod daya;
 mod earn;

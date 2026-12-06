@@ -110,7 +110,7 @@ fn country(code: &str) -> Option<&'static Country> {
     COUNTRIES.iter().find(|c| c.code == code)
 }
 
-static MENTO: LazyLock<Option<MentoClient>> =
+pub(super) static MENTO: LazyLock<Option<MentoClient>> =
     LazyLock::new(|| MentoClient::new(env::var("ATLAS_CELO_RPC_URL").ok()).ok());
 
 #[derive(Clone)]
