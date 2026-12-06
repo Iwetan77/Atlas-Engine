@@ -880,6 +880,10 @@ fn valid_hash(hash: &str) -> bool {
     hash.len() == 66 && hash.starts_with("0x") && hash[2..].bytes().all(|b| b.is_ascii_hexdigit())
 }
 // UTC civil date from Unix days; no shell clock or local timezone dependence.
+/// The 1Click client, for other modules routing through it (Earn on Stellar).
+pub(super) fn one_click(state: &AppState) -> &Client {
+    &state.near.client
+}
 pub(super) fn deadline_utc(seconds_from_now: u64) -> String {
     let unix = now() / 1000 + seconds_from_now;
     let z = (unix / 86400) as i64 + 719468;

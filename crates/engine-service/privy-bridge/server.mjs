@@ -10,6 +10,7 @@ import {PrivyClient} from '@privy-io/node';
 import {buildSale,finishSale,buildSuiTransfer,buildSuiTransferAll,finishSuiTransfer,quoteSwap, buildSuiSwap, finishSuiSwap, rawSignRequest, prepareSuiCashout, quoteSale, prepareSale, saleGasBudget} from './sui-swap.mjs';
 import {checkSignature, escrowKey, signable, signForEscrow} from './base-authorization.mjs';
 import {arcPayout, arcState, TooCostly} from './arc-escrow.mjs';
+import * as blend from './stellar-blend.mjs';
 import {agentFor, approveAction, approveTypedData, cancelAction, checkApproval, leverageAction, moveAction,
   orderAction, post as hlPost, signAsAgent, tpslAction} from './hyperliquid.mjs';
 import {prepareCashOut,finishCashOut} from './hyperliquid-cashout.mjs';
@@ -40,14 +41,21 @@ function send(response, status, body) {
   response.end(JSON.stringify(body));
 }
 
-async function ensureReceivingWallet(userId, chainType) {
-  const externalId = `atlas_${chainType}_${createHash('sha256').update(userId).digest('hex').slice(0, 32)}`;
-  for await (const wallet of privy.wallets().list({external_id: externalId})) {
+const receivingId = (userId, chainType) => `atlas_${chainType}_${createHash('sha256').update(userId).digest('hex').slice(0, 32)}`;
+// The user's wallet on a chain if Atlas made one, without making it.
+async function findReceivingWallet(userId, chainType) {
+  for await (const wallet of privy.wallets().list({external_id: receivingId(userId, chainType)})) {
     if (wallet.chain_type !== chainType || !wallet.address) {
       throw new Error('Atlas receiving wallet does not match its chain');
     }
     return wallet;
   }
+  return null;
+}
+async function ensureReceivingWallet(userId, chainType) {
+  const externalId = receivingId(userId, chainType);
+  const found = await findReceivingWallet(userId, chainType);
+  if (found) return found;
   return privy.wallets().create({
     chain_type: chainType,
     owner: {user_id: userId},
@@ -82,6 +90,7 @@ const server = createServer(async (request, response) => {
   const signAuthorization = request.method === 'POST' && request.url === '/evm/sign-authorization';
   const signEscrow = request.method === 'POST' && request.url === '/escrow/sign-authorization';
   const arcEscrow = request.method === 'POST' && request.url === '/escrow/arc-payout';
+  const stellarRoute = request.method === 'POST' && ['/stellar/blend/state','/stellar/blend/prepare','/stellar/blend/commit'].includes(request.url);
   const hlRoute = request.method === 'POST' && request.url.startsWith('/hyperliquid/') ?
     request.url.slice('/hyperliquid/'.length) : null;
   const hyperliquid = ['agent', 'approve_prepare', 'approve', 'leverage', 'order', 'tpsl', 'cancel', 'move', 'cashout_prepare', 'cashout'].includes(hlRoute);
@@ -95,7 +104,7 @@ const server = createServer(async (request, response) => {
   const suiSwapCommit = request.method === 'POST' && request.url === '/sui/swap/commit';
   const suiCashoutPrepare = request.method === 'POST' && request.url === '/sui/cashout/prepare';
   const suiCashoutCommit = request.method === 'POST' && request.url === '/sui/cashout/commit';
-  if (!predictionRoute && !verifyOnly && !ensureWallet && !signAuthorization && !signEscrow && !arcEscrow && !hyperliquid && !suiQuote &&
+  if (!predictionRoute && !verifyOnly && !ensureWallet && !signAuthorization && !signEscrow && !arcEscrow && !stellarRoute && !hyperliquid && !suiQuote &&
       !suiBalanceRead && !suiSale && !refRoute && !suiCashoutPrepare && !suiCashoutCommit &&
       !suiSwapPrepare && !suiSwapCommit) {
     response.writeHead(404).end();
@@ -178,6 +187,35 @@ const server = createServer(async (request, response) => {
         send(response, 200, {userId, escrow: signed.address, signature: signed.signature});
       } catch (error) {
         send(response, 400, {error: `invalid link payout: ${error.message}`});
+      }
+      return;
+    }
+    // Savings on Stellar (stellar-blend.mjs): the user's own Stellar wallet, every transaction
+    // approved on their device. Amounts are strings; Refused means nothing was sent.
+    if(stellarRoute){
+      try{
+        // Reading savings never makes a wallet; only putting money in does.
+        if(request.url==='/stellar/blend/state'){
+          const found=input.create===true?await ensureReceivingWallet(userId,'stellar'):await findReceivingWallet(userId,'stellar');
+          const now=found?await blend.state(found.address):{address:null,...await blend.rate()};
+          send(response,200,{userId,...Object.fromEntries(Object.entries(now).map(([k,v])=>[k,typeof v==='bigint'?v.toString():v]))});
+          return;
+        }
+        const wallet=await ensureReceivingWallet(userId,'stellar');
+        if(request.url==='/stellar/blend/prepare'){
+          const built=await blend.build(wallet.address,input);
+          const approval=deviceApprovals.put({userId,wallet,appId,messages:blend.hashes(built.txs),
+            data:{step:built.step,envelopes:built.txs.map(t=>t.toXDR())},operation:'/stellar/blend/commit'});
+          send(response,200,{userId,address:wallet.address,step:built.step,amount:built.amount??null,...approval});
+          return;
+        }
+        const item=deviceApprovals.take({prepareId:input.prepareId,userId,wallet,signatures:input.signatures,operation:request.url});
+        const signatures=await deviceSign(privy,item);
+        const txIds=await blend.submit(blend.attach(wallet.address,blend.restore(item.data.envelopes),signatures));
+        send(response,200,{userId,address:wallet.address,ok:true,step:item.data.step,txIds});
+      }catch(error){
+        send(response,error instanceof blend.Refused?409:502,{error:approvalFailure(error,'Stellar savings unavailable'),
+          txIds:error.sent??[],maybeSent:error.maybeSent===true});
       }
       return;
     }

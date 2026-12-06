@@ -453,10 +453,11 @@ async fn read_portfolio(
     let catalog = markets::catalog(&state.markets).await?;
 
     // Every other source is read at once; one that fails leaves only its own holdings unread.
-    let (cash, perps, predicted, base, (solana, gas_sol), sui, near, monad) = tokio::join!(
+    let (cash, perps, predicted, stellar, base, (solana, gas_sol), sui, near, monad) = tokio::join!(
         other_cash(state, &evm),
         perps_margin(state, &evm),
         predictions_held(state, headers, &user.user_id),
+        stellar_savings(state, headers, &user.user_id),
         async {
             let mut found = Found::default();
             base_coins(state, &evm, &catalog, &trades, &mut found).await;
@@ -479,7 +480,9 @@ async fn read_portfolio(
         near_coins(state, headers, user),
         monad_coins(state, &user.user_id, &evm),
     );
-    for found in [cash, perps, predicted, base, solana, sui, near, monad] {
+    for found in [
+        cash, perps, predicted, stellar, base, solana, sui, near, monad,
+    ] {
         read.extend(found.read);
         unsure.extend(found.unsure);
     }
@@ -557,6 +560,22 @@ async fn perps_margin(state: &AppState, evm: &str) -> Found {
         Err(_) => found
             .unsure
             .push(Unsure::One("perps", "hyperliquid", "usdc".into())),
+    }
+    found
+}
+
+async fn stellar_savings(state: &AppState, headers: &HeaderMap, owner: &str) -> Found {
+    let mut found = Found::default();
+    // Savings in Blend count as cash in Earn; USDC left in the Stellar wallet as plain cash.
+    match blend::savings(state, headers, owner).await {
+        Ok((lent, loose)) => {
+            found.read.extend(cash_held("stellar", "earn", lent));
+            found.read.extend(cash_held("stellar", "wallet", loose));
+        }
+        Err(_) => found.unsure.extend([
+            Unsure::One("earn", "stellar", "usdc".into()),
+            Unsure::One("wallet", "stellar", "usdc".into()),
+        ]),
     }
     found
 }
