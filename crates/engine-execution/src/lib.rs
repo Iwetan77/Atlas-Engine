@@ -2,6 +2,7 @@
 
 pub mod balance;
 pub mod cctp;
+pub mod celo;
 pub mod cow;
 pub mod funding;
 pub mod gateway;

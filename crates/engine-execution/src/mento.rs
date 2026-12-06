@@ -12,8 +12,8 @@ pub const ROUTER: &str = "0x4861840c2efb2b98312b0ae34d86fd73e8f9b6f6";
 pub const CELO_USDC: &str = "0xceba9300f2b948710d2653dd7b07f33a8b32118c";
 pub const USDM: &str = "0x765de816845861e75a25fca122bb6898b8b1282a";
 // USDC/USDm pools, and the pools over Mento's oracle exchanges (USDm ↔ local coins).
-const POOL_FACTORY: &str = "0xa849b475fe5a4b5c9c3280152c7a1945b907613b";
-const ORACLE_FACTORY: &str = "0x22abd4adf6aab38ac1022352d496a07acee5acb3";
+pub(crate) const POOL_FACTORY: &str = "0xa849b475fe5a4b5c9c3280152c7a1945b907613b";
+pub(crate) const ORACLE_FACTORY: &str = "0x22abd4adf6aab38ac1022352d496a07acee5acb3";
 const FORNO: &str = "https://forno.celo.org";
 // What's sent on top of the exact price, for the rate moving before it lands. It goes to the
 // recipient, never to anyone else: the swap pays out everything it makes.
@@ -97,19 +97,22 @@ pub enum MentoError {
     Invalid,
 }
 
+/// One hop of a Mento route: (from, to, factory).
+pub type Hop = (&'static str, &'static str, &'static str);
+
 // (from, to, factory) hops for USDC → `coin`.
-fn route(coin: &Coin) -> [(&'static str, &'static str, &'static str); 2] {
+fn route(coin: &Coin) -> [Hop; 2] {
     [
         (CELO_USDC, USDM, POOL_FACTORY),
         (USDM, coin.token, ORACLE_FACTORY),
     ]
 }
 
-fn word(n: u128) -> String {
+pub(crate) fn word(n: u128) -> String {
     format!("{n:064x}")
 }
 
-fn word_address(address: &str) -> String {
+pub(crate) fn word_address(address: &str) -> String {
     format!(
         "{:0>64}",
         address.trim_start_matches("0x").to_ascii_lowercase()
@@ -117,9 +120,12 @@ fn word_address(address: &str) -> String {
 }
 
 fn encoded_route(coin: &Coin) -> String {
-    let hops = route(coin);
+    encoded_hops(&route(coin))
+}
+
+pub(crate) fn encoded_hops(hops: &[Hop]) -> String {
     let mut out = word(hops.len() as u128);
-    for (from, to, factory) in hops {
+    for (from, to, factory) in hops.iter().copied() {
         out += &word_address(from);
         out += &word_address(to);
         out += &word_address(factory);
@@ -172,24 +178,70 @@ impl MentoClient {
 
     /// How much of `coin` `usdc_in` Celo USDC buys right now (18 decimals).
     pub async fn amount_out(&self, coin: &Coin, usdc_in: u128) -> Result<u128, MentoError> {
+        self.amount_out_via(&route(coin), usdc_in).await
+    }
+
+    /// What `amount_in` of the first hop's token turns into along `hops`, right now.
+    pub async fn amount_out_via(&self, hops: &[Hop], amount_in: u128) -> Result<u128, MentoError> {
         // getAmountsOut(amountIn, (from,to,factory)[])
         let data = format!(
             "0x66e56f6d{}{}{}",
-            word(usdc_in),
+            word(amount_in),
             word(64),
-            encoded_route(coin)
+            encoded_hops(hops)
         );
-        let body: Value = self
+        last_amount(&self.call(ROUTER, &data).await?)
+    }
+
+    // One eth_call's whole answer (result or error).
+    async fn call(&self, to: &str, data: &str) -> Result<Value, MentoError> {
+        self.rpc("eth_call", json!([{"to":to,"data":data},"latest"]))
+            .await
+    }
+
+    /// Several calls in one request, answered in the order asked.
+    pub(crate) async fn rpc_batch(
+        &self,
+        calls: &[(&str, Value)],
+    ) -> Result<Vec<Value>, MentoError> {
+        let body: Vec<Value> = calls
+            .iter()
+            .enumerate()
+            .map(|(id, (method, params))| json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))
+            .collect();
+        let answers: Vec<Value> = self
             .http
             .post(&self.rpc)
-            .json(&json!({"jsonrpc":"2.0","id":1,"method":"eth_call",
-                "params":[{"to":ROUTER,"data":data},"latest"]}))
+            .json(&body)
             .send()
             .await?
             .error_for_status()?
             .json()
             .await?;
-        last_amount(&body)
+        let mut ordered = vec![Value::Null; calls.len()];
+        for answer in answers {
+            let slot = answer["id"]
+                .as_u64()
+                .and_then(|i| ordered.get_mut(i as usize))
+                .ok_or(MentoError::Invalid)?;
+            *slot = answer;
+        }
+        if ordered.iter().any(Value::is_null) {
+            return Err(MentoError::Invalid);
+        }
+        Ok(ordered)
+    }
+
+    pub(crate) async fn rpc(&self, method: &str, params: Value) -> Result<Value, MentoError> {
+        Ok(self
+            .http
+            .post(&self.rpc)
+            .json(&json!({"jsonrpc":"2.0","id":1,"method":method,"params":params}))
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?)
     }
 
     /// The Celo USDC to swap so that at least `want` of `coin` lands, with [`ROOM_BPS`] on top.

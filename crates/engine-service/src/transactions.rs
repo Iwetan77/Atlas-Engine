@@ -334,6 +334,7 @@ pub(super) fn title(kind: &str, symbol: &str) -> String {
         "move_to_trading" => "Moved to trading",
         "move_to_spendable" => "Moved to spendable",
         "move_from_arc" => "Moved from Arc",
+        "move_from_celo" => "Moved from Celo",
         _ => "Transaction",
     };
     if symbol.is_empty() {

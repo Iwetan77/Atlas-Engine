@@ -511,6 +511,33 @@ async fn other_cash(state: &AppState, evm: &str) -> Found {
                 .push(Unsure::One("wallet", "arc", "usdc".into()));
         }
     }
+    // USDC, USDT or a country's coin sent to the user's own Celo address: theirs, until moved.
+    match celo::holdings(evm).await {
+        Ok(held) => found
+            .read
+            .extend(held.into_iter().map(|(asset, units, value)| Held {
+                asset_id: asset.symbol.to_ascii_lowercase(),
+                symbol: asset.symbol.into(),
+                name: asset.symbol.into(),
+                kind: "cash".into(),
+                chain: "celo".into(),
+                location: "wallet".into(),
+                icon_url: None,
+                amount: usd(units / 10u128.pow(asset.decimals - 6)),
+                units,
+                decimals: asset.decimals,
+                value_usdc: value,
+                seen_ms: 0,
+            })),
+        Err((_, error)) => {
+            eprintln!("Celo balance unavailable: {error}");
+            found.unsure.extend(
+                engine_execution::celo::assets()
+                    .iter()
+                    .map(|a| Unsure::One("wallet", "celo", a.symbol.to_ascii_lowercase())),
+            );
+        }
+    }
     // Savings on Aave and Morpho are cash that's earning: they count, labelled as being in Earn.
     match earn::base_savings_units(state, evm).await {
         Ok(units) => found.read.extend(cash_held("base", "earn", units)),

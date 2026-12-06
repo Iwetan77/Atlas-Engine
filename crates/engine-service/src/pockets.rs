@@ -75,6 +75,8 @@ enum Direction {
     ToSpendable,
     // Cash on Arc into Spendable, over CCTP.
     FromArc,
+    // Everything held on Celo into Spendable, through a Relay deposit address.
+    FromCelo,
 }
 
 impl Direction {
@@ -83,6 +85,7 @@ impl Direction {
             "to_trading" => Some(Self::ToTrading),
             "to_spendable" => Some(Self::ToSpendable),
             "from_arc" => Some(Self::FromArc),
+            "from_celo" => Some(Self::FromCelo),
             _ => None,
         }
     }
@@ -91,6 +94,7 @@ impl Direction {
             Self::ToTrading => "to_trading",
             Self::ToSpendable => "to_spendable",
             Self::FromArc => "from_arc",
+            Self::FromCelo => "from_celo",
         }
     }
     fn labels(self) -> (&'static str, &'static str) {
@@ -98,11 +102,12 @@ impl Direction {
             Self::ToTrading => ("Spendable balance", "Trading balance"),
             Self::ToSpendable => ("Trading balance", "Spendable balance"),
             Self::FromArc => ("Cash on Arc", "Spendable balance"),
+            Self::FromCelo => ("Money on Celo", "Spendable balance"),
         }
     }
     fn eta(self) -> &'static str {
         match self {
-            Self::FromArc => "Under a minute",
+            Self::FromArc | Self::FromCelo => "Under a minute",
             _ => "A few seconds",
         }
     }
@@ -123,6 +128,8 @@ struct MoveQuote {
     gasless: Option<engine_execution::relay_link::GaslessMove>,
     // Arc → Spendable: Circle's part of `fee`, burned on top (the rest is Arc gas).
     cctp_fee: u128,
+    // Celo → Spendable: each coin's part, and the deposit address they all pay.
+    celo: Option<(Vec<celo::Leg>, String)>,
     expires: u64,
     plan: Option<Value>,
     preparation: Arc<tokio::sync::Mutex<()>>,
@@ -210,7 +217,7 @@ pub(super) async fn quote(
 ) -> Result<Json<Value>, ApiError> {
     let user = app_balance::verified_wallets(&state, &headers).await?;
     let direction = Direction::parse(&req.direction)
-        .ok_or_else(|| bad("direction must be to_trading, to_spendable or from_arc"))?;
+        .ok_or_else(|| bad("direction must be to_trading, to_spendable, from_arc or from_celo"))?;
     let (evm, solana) = wallets(&user)?;
     let currency = req.amount.currency.clone();
     markets::checked_currency(&currency)?;
@@ -220,6 +227,7 @@ pub(super) async fn quote(
         .ok_or_else(|| bad("amount too large"))?
         / rate;
     let mut cctp_fee = 0;
+    let mut celo_move = None;
     let (land, fee, gasless, available) = match direction {
         Direction::ToTrading => {
             let cash = state
@@ -294,6 +302,26 @@ pub(super) async fn quote(
             cctp_fee = circle;
             (land, circle + gas, None, cash)
         }
+        // Always everything held there: each coin's gas comes out of the coin itself.
+        Direction::FromCelo => {
+            let (legs, usdc, held, _) = celo::plan(&evm).await?;
+            let deposit = state
+                .relay_link
+                .deposit_address(
+                    engine_execution::celo::CHAIN_ID,
+                    engine_execution::mento::CELO_USDC,
+                    &evm,
+                    usdc,
+                )
+                .await
+                .map_err(|error| {
+                    eprintln!("move from celo: Relay didn't quote ({error})");
+                    not_moving()
+                })?;
+            let land = deposit.minimum_out;
+            celo_move = Some((legs, deposit.address));
+            (land, held.saturating_sub(land), None, held)
+        }
     };
     if land == 0 {
         return Err(conflict("That's too small to move."));
@@ -319,6 +347,7 @@ pub(super) async fn quote(
             fee,
             gasless,
             cctp_fee,
+            celo: celo_move,
             expires,
             plan: None,
             preparation: Arc::new(tokio::sync::Mutex::new(())),
@@ -407,6 +436,20 @@ pub(super) async fn execute(
             .await?;
             (intent_id, steps, quote.fee)
         }
+        Direction::FromCelo => {
+            let (legs, deposit) = quote.celo.clone().ok_or_else(not_moving)?;
+            let steps = celo::steps(&legs, &deposit, now() / 1000);
+            let (intent_id, steps) = markets::plan_celo_move(
+                &state,
+                user.user_id.clone(),
+                quote.evm.clone(),
+                &deposit,
+                legs.len(),
+                steps,
+            )
+            .await?;
+            (intent_id, steps, quote.fee)
+        }
     };
     let (from, to) = quote.direction.labels();
     let summary = vec![
@@ -479,6 +522,7 @@ mod tests {
             Direction::ToTrading,
             Direction::ToSpendable,
             Direction::FromArc,
+            Direction::FromCelo,
         ] {
             assert_eq!(Direction::parse(d.name()), Some(d));
         }
