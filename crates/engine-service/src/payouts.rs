@@ -118,6 +118,8 @@ struct PayoutQuote {
     owner: String,
     wallet: String,
     address: String,
+    // Paid to someone on Atlas by handle: "@ada". Their coin lands at their own Celo address.
+    handle: Option<String>,
     country: &'static str,
     coin: Coin,
     want: u128,
@@ -179,7 +181,11 @@ pub(super) async fn countries() -> Json<Value> {
 #[serde(rename_all = "camelCase")]
 pub(super) struct PayoutRequest {
     country: String,
+    #[serde(default)]
     address: String,
+    // Someone on Atlas, instead of an address: paid at their own Celo address.
+    #[serde(default)]
+    handle: Option<String>,
     // What the recipient gets, in their country's currency.
     amount: markets::Money,
     // The user's own display currency, for the fee and what leaves their balance.
@@ -199,10 +205,28 @@ pub(super) async fn quote(
         .filter(|w| markets::looks_like_evm_address(w))
         .ok_or_else(|| conflict("Your wallet isn't ready yet. Try again in a minute."))?;
     let place = country(&req.country).ok_or_else(|| bad("unknown country"))?;
+    let handle = req
+        .handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|h| !h.is_empty());
+    // A wallet in Nigeria is paid at a bank; someone on Atlas can hold naira as NGNm.
     let coin = mento::coin(place.currency)
-        .filter(|_| place.code != "NG")
+        .filter(|_| place.code != "NG" || handle.is_some())
         .ok_or_else(|| bad("Nigeria pays out to a bank"))?;
-    let address = req.address.trim().to_owned();
+    let (address, handle) = match handle {
+        Some(handle) => {
+            let (id, handle, evm) = state.social.handle_wallet(handle).await?.ok_or((
+                StatusCode::NOT_FOUND,
+                "No one on Atlas has that handle.".into(),
+            ))?;
+            if id == user.user_id {
+                return Err(bad("That's you."));
+            }
+            (evm, Some(format!("@{handle}")))
+        }
+        None => (req.address.trim().to_owned(), None),
+    };
     if !markets::looks_like_evm_address(&address) {
         return Err(bad(
             "That isn't a wallet address. Check it and paste it again.",
@@ -268,6 +292,7 @@ pub(super) async fn quote(
                 owner: user.user_id,
                 wallet,
                 address: address.clone(),
+                handle: handle.clone(),
                 country: place.code,
                 coin,
                 want,
@@ -282,6 +307,7 @@ pub(super) async fn quote(
         "quoteId": quote_id,
         "country": place.code,
         "address": address,
+        "handle": handle,
         "receive": {"amount": markets::format_units(want / 1_000_000_000_000, 6), "currency": place.currency},
         "coin": coin.symbol,
         "fee": money(fee, &currency, rate),
@@ -345,7 +371,7 @@ pub(super) async fn execute(
     .await?;
     let get = markets::format_units(quote.want / 1_000_000_000_000, 6);
     let summary = vec![
-        json!({"label":"To","value":near_intents::short_address(&quote.address)}),
+        json!({"label":"To","value":quote.handle.clone().unwrap_or_else(|| near_intents::short_address(&quote.address))}),
         json!({"label":"Country","value":place.name}),
         json!({"label":"They get","value":format!("{} {}", money_text(&get), place.currency)}),
         json!({"label":"Fee","value":markets::say_money(fee, &quote.currency, rate)}),
@@ -357,7 +383,10 @@ pub(super) async fn execute(
     let mut receipt = transactions::Receipt::plan(&user.user_id, &plan);
     receipt.symbol = quote.coin.symbol.into();
     receipt.usdc_units = Some(total.to_string());
-    receipt.title = format!("Paid out to {}", place.name);
+    receipt.title = match &quote.handle {
+        Some(handle) => format!("Sent {} to {handle}", place.currency),
+        None => format!("Paid out to {}", place.name),
+    };
     state.history.put(&receipt).await?;
     Ok(Json(plan))
 }

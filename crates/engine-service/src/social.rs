@@ -559,6 +559,18 @@ impl SocialState {
     pub(super) async fn user_of_handle(&self, handle: &str) -> Result<Option<String>, ApiError> {
         Ok(self.find_handle(handle).await?.map(|r| r.user_id))
     }
+    /// Who `handle` is ("@ada" or "ada"): their user id, handle and EVM wallet.
+    pub(super) async fn handle_wallet(
+        &self,
+        handle: &str,
+    ) -> Result<Option<(String, String, String)>, ApiError> {
+        let handle = handle.trim().trim_start_matches('@').to_ascii_lowercase();
+        Ok(self
+            .find_handle(&handle)
+            .await?
+            .map(|r| (r.user_id, r.handle, r.evm_wallet)))
+    }
+
     async fn find_handle(&self, handle: &str) -> Result<Option<HandleRecord>, ApiError> {
         if let Some(pg) = &self.postgres {
             let row = pg.query_opt("SELECT user_id, handle, display_name, evm_wallet, solana_wallet FROM atlas_handles WHERE handle=$1", &[&handle]).await.map_err(internal)?;
