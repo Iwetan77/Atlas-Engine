@@ -1716,7 +1716,7 @@ const RELAY_DEPOSITS: &[DepositOption] = &[
         asset_id: "",
         dollar: true,
         asset_icon: "https://cdn.layerswap.io/layerswap/currencies/usdc.png",
-        chain_icon: None,
+        chain_icon: Some("https://assets.relay.link/icons/5042/light.png"),
         featured: true,
     },
 ];
