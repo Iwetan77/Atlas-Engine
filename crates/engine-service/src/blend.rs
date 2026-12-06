@@ -32,7 +32,10 @@ const REFUEL_BELOW: u128 = 5_000_000;
 const FROZEN: u64 = 4;
 const QUOTE_MS: u64 = 60_000;
 const DEPOSIT_SECS: u64 = 30 * 60;
-const HELD_TTL: Duration = Duration::from_secs(20);
+// Savings change only through Atlas's own steps, which clear this; interest moves slowly.
+const HELD_TTL: Duration = Duration::from_secs(60);
+// The pool's rate moves slowly too: Earn reads it at most every five minutes.
+const RATE_TTL: Duration = Duration::from_secs(300);
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -231,15 +234,25 @@ async fn bridge(
         .map_err(|f| (StatusCode::BAD_GATEWAY, f.reason))
 }
 
-async fn wallet(state: &AppState, headers: &HeaderMap, create: bool) -> Result<Wallet, ApiError> {
+// The Stellar wallet and its savings. Without a wallet, the pool's rate only when `rate` asks.
+async fn wallet(
+    state: &AppState,
+    headers: &HeaderMap,
+    create: bool,
+    rate: bool,
+) -> Result<Wallet, ApiError> {
     let body = bridge(
         state,
         headers,
         "/stellar/blend/state",
-        json!({"create":create}),
+        json!({"create":create,"rate":rate}),
     )
     .await?;
-    Ok(read_wallet(&body))
+    let w = read_wallet(&body);
+    if w.address.is_some() || rate {
+        *state.blend.rate.lock().map_err(internal)? = Some((Instant::now(), w.apy, w.status));
+    }
+    Ok(w)
 }
 
 // ---- Stored intents ----
@@ -414,6 +427,8 @@ struct Quote {
 pub(super) struct BlendState {
     quotes: Arc<Mutex<HashMap<String, Quote>>>,
     held: Arc<Mutex<HashMap<String, (Instant, Wallet)>>>,
+    // The pool's last rate and status, and when they were read.
+    rate: Arc<Mutex<Option<(Instant, f64, u64)>>>,
     store: Store,
 }
 
@@ -444,6 +459,7 @@ impl BlendState {
         Ok(Self {
             quotes: Arc::new(Mutex::new(HashMap::new())),
             held: Arc::new(Mutex::new(HashMap::new())),
+            rate: Arc::new(Mutex::new(None)),
             store: Store {
                 postgres,
                 memory: Arc::new(Mutex::new(HashMap::new())),
@@ -473,23 +489,28 @@ pub(super) async fn option(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(f64, Value), ApiError> {
-    let w = wallet(state, headers, false).await?;
+    let cached = *state.blend.rate.lock().map_err(internal)?;
+    let apy = match cached {
+        Some((read, apy, _)) if read.elapsed() < RATE_TTL => apy,
+        _ => wallet(state, headers, false, true).await?.apy,
+    };
     Ok((
-        w.apy,
+        apy,
         json!({"optionId":OPTION_ID,"name":"USDC savings","venue":"Blend","chain":"stellar","asset":"USDC",
-            "apyPct":format!("{:.2}",w.apy),"iconUrl":null,"venueIconUrl":ICON,
+            "apyPct":format!("{apy:.2}"),"iconUrl":null,"venueIconUrl":ICON,
             "about":"Your USDC on Stellar, lent in Blend's Fixed pool. Take it out any time."}),
     ))
 }
 
-// The user's Stellar savings, read at most every 20 seconds.
+// The user's Stellar savings, read at most once a minute. Someone without a Stellar wallet costs
+// one lookup, no pool reads.
 async fn held(state: &AppState, headers: &HeaderMap, owner: &str) -> Result<Wallet, ApiError> {
     if let Some((read, w)) = state.blend.held.lock().map_err(internal)?.get(owner) {
         if read.elapsed() < HELD_TTL {
             return Ok(w.clone());
         }
     }
-    let w = wallet(state, headers, false).await?;
+    let w = wallet(state, headers, false, false).await?;
     state
         .blend
         .held
@@ -664,7 +685,7 @@ pub(super) async fn quote(
     rate: u128,
 ) -> Result<Value, ApiError> {
     // Putting money in makes the Stellar wallet if it isn't there yet; reading never does.
-    let w = wallet(state, headers, deposit).await?;
+    let w = wallet(state, headers, deposit, true).await?;
     let stellar = w.address.clone().unwrap_or_default();
     let (mut all, mut xlm, mut xlm_cost) = (false, 0, 0);
     let fee = if deposit {
@@ -918,7 +939,7 @@ pub(super) async fn execute(
     } else {
         // Everything taken out pays out what's lent now; the few seconds of interest after it stay
         // in the Stellar wallet and go in with the next deposit.
-        let w = wallet(state, headers, false).await?;
+        let w = wallet(state, headers, false, true).await?;
         if w.address.as_deref() != Some(&q.stellar) {
             return Err(venue("Your Stellar wallet changed; nothing was sent"));
         }

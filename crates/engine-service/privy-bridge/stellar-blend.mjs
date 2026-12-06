@@ -128,9 +128,11 @@ export async function xlmQuote() {
   return best;
 }
 
-/** Everything the engine needs to plan: the wallet, its savings, and what 1 XLM costs (3% room). */
-export async function state(address) {
-  const [wallet, savings, xlm] = await Promise.all([account(address), position(address), xlmQuote().catch(() => null)]);
+/** Everything the engine needs to plan: the wallet, its savings, and what 1 XLM costs (3% room,
+ * left out for a plain balance read). */
+export async function state(address, {xlmPrice = true} = {}) {
+  const [wallet, savings, xlm] = await Promise.all([account(address), position(address),
+    xlmPrice ? xlmQuote().catch(() => null) : null]);
   return {address, ...wallet, ...savings, xlmCost: xlm ? xlm.cost * 103n / 100n + 1n : null};
 }
 
