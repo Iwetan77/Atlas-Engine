@@ -197,7 +197,8 @@ const server = createServer(async (request, response) => {
         // Reading savings never makes a wallet; only putting money in does.
         if(request.url==='/stellar/blend/state'){
           const found=input.create===true?await ensureReceivingWallet(userId,'stellar'):await findReceivingWallet(userId,'stellar');
-          const now=found?await blend.state(found.address):{address:null,...await blend.rate()};
+          // No wallet: the pool's rate only when asked (a balance read doesn't need it).
+          const now=found?await blend.state(found.address,{xlmPrice:input.rate!==false}):input.rate===false?{address:null,supplied:0n}:{address:null,...await blend.rate()};
           send(response,200,{userId,...Object.fromEntries(Object.entries(now).map(([k,v])=>[k,typeof v==='bigint'?v.toString():v]))});
           return;
         }

@@ -256,11 +256,22 @@ pub(super) async fn savings_units(state: &AppState, wallet: &str) -> Result<u128
 
 // Everything saving on Base (Aave and Morpho) in USDC units: what the balance counts as in Earn.
 pub(super) async fn base_savings_units(state: &AppState, wallet: &str) -> Result<u128, ApiError> {
-    let mut total = savings_units(state, wallet).await?;
-    for (vault, _, _) in MORPHO_VAULTS {
-        total = total.saturating_add(vault_position(state, vault, wallet).await?.1);
-    }
-    Ok(total)
+    let (aave, vaults) =
+        tokio::try_join!(savings_units(state, wallet), vault_positions(state, wallet))?;
+    Ok(vaults
+        .iter()
+        .fold(aave, |total, (_, assets)| total.saturating_add(*assets)))
+}
+
+// Each pinned Morpho vault's (shares, assets) for `wallet`, in MORPHO_VAULTS order, read at once.
+async fn vault_positions(state: &AppState, wallet: &str) -> Result<[(u128, u128); 3], ApiError> {
+    let [a, b, c] = MORPHO_VAULTS.map(|(vault, _, _)| vault);
+    let (a, b, c) = tokio::try_join!(
+        vault_position(state, a, wallet),
+        vault_position(state, b, wallet),
+        vault_position(state, c, wallet)
+    )?;
+    Ok([a, b, c])
 }
 
 fn vault_for(option_id: &str) -> Option<(&'static str, &'static str)> {
@@ -665,20 +676,27 @@ pub(super) async fn positions(
     let user = app_balance::verified_wallets(&state, &headers).await?;
     let currency = currency_of(q.currency)?;
     let rate = app_balance::fx_rate(&currency).await?;
-    let mut positions = Vec::new();
-    if let Some(wallet) = user.evm_wallet.as_deref().filter(|w| !w.is_empty()) {
-        let (units, apy) = tokio::try_join!(savings_units(&state, wallet), usdc_apy(&state))?;
+    // Base, Solana and Stellar are read at once: the slowest sets the wait, not their sum.
+    let base = async {
+        let mut positions = Vec::new();
+        let Some(wallet) = user.evm_wallet.as_deref().filter(|w| !w.is_empty()) else {
+            return Ok::<_, ApiError>(positions);
+        };
+        let (units, apy, vaults) = tokio::try_join!(
+            savings_units(&state, wallet),
+            usdc_apy(&state),
+            vault_positions(&state, wallet)
+        )?;
         if units > 0 {
             positions.push(json!({"optionId":OPTION_ID,"name":"USDC savings","venue":"Aave","amount":usdc(units),
                 "value":money(units,&currency,rate),"apyPct":format!("{apy:.2}")}));
         }
-        let mut held = Vec::new();
-        for (vault, option_id, _) in MORPHO_VAULTS {
-            let (_, units) = vault_position(&state, vault, wallet).await?;
-            if units > 0 {
-                held.push((option_id, units));
-            }
-        }
+        let held: Vec<_> = MORPHO_VAULTS
+            .iter()
+            .zip(vaults)
+            .filter(|(_, (_, units))| *units > 0)
+            .map(|((_, option_id, _), (_, units))| (*option_id, units))
+            .collect();
         if !held.is_empty() {
             let vaults = morpho_vaults(&state).await.unwrap_or_default();
             for (option_id, units) in held {
@@ -690,8 +708,13 @@ pub(super) async fn positions(
                     "amount":usdc(units),"value":money(units,&currency,rate),"apyPct":format!("{apy:.2}")}));
             }
         }
-    }
-    if let Some(owner) = user.solana_wallet.as_deref().filter(|w| !w.is_empty()) {
+        Ok(positions)
+    };
+    let solana = async {
+        let mut positions = Vec::new();
+        let Some(owner) = user.solana_wallet.as_deref().filter(|w| !w.is_empty()) else {
+            return Ok::<_, ApiError>(positions);
+        };
         let held = solana_wallet(&state, owner).await?;
         if held
             .iter()
@@ -714,8 +737,13 @@ pub(super) async fn positions(
                 "venue":"Jito","amount":markets::format_units(jito_shares,9),
                 "value":money(units,&currency,rate),"apyPct":format!("{:.2}",market.apy)}));
         }
-    }
-    match blend::position(&state, &headers, &user.user_id, &currency, rate).await {
+        Ok(positions)
+    };
+    let stellar = blend::position(&state, &headers, &user.user_id, &currency, rate);
+    let (base, solana, stellar) = tokio::join!(base, solana, stellar);
+    let mut positions = base?;
+    positions.extend(solana?);
+    match stellar {
         Ok(Some(position)) => positions.push(position),
         Ok(None) => {}
         Err((_, error)) => eprintln!("Blend savings unavailable: {error}"),
