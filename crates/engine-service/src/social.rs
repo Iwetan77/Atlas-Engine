@@ -71,6 +71,9 @@ struct SendQuote {
     gas_units: u128,
     // The Atlas Friend being paid (their user id), kept as a recent once the send is confirmed.
     friend: Option<String>,
+    // Paid from the sender's Arc cash: one transfer on Arc, its gas (`network_units`) from the same
+    // cash. A link paid this way is held on Arc.
+    from_arc: bool,
 }
 // Sends, bank cash-outs and Atlas Links are paid from Spendable (USDC in the Base wallet) only.
 // What one costs beyond its amount: (network fee, one-time gas top-up). With ETH in the wallet the
@@ -170,6 +173,22 @@ async fn spend_plan(
     let (intent_id, transactions) =
         markets::plan_relay_move(state, owner, evm.into(), "base", moved).await?;
     Ok((intent_id, transactions, fee, 0))
+}
+
+// Paying `gift` from Arc cash: (a link's claim reserve, the transfer's gas), when the cash covers
+// both; None when it doesn't or Arc can't be priced now.
+async fn arc_costs(wallet: &str, link: bool, gift: u128) -> Option<(u128, u128)> {
+    let cash = app_balance::arc_cash(wallet).await.ok()?;
+    if cash < gift {
+        return None;
+    }
+    let gas = markets::arc_transfer_cost().await.ok()?;
+    let reserve = if link {
+        markets::arc_claim_reserve().await.ok()?
+    } else {
+        0
+    };
+    (cash >= gift + reserve + gas).then_some((reserve, gas))
 }
 
 // A send Spendable can't cover with its costs: says what it comes to with them (the fee, any network
@@ -983,11 +1002,11 @@ pub(super) async fn send_quote(
     };
     markets::check_limits(gift_units, &req.amount.currency, rate)?;
     // A link also carries what paying out its claim costs, so the friend gets it all.
-    let fee_units = match &link {
+    let mut fee_units = match &link {
         Some((escrow, _)) => cashlinks::claim_fee(&state, &wallet, escrow, gift_units).await,
         None => 0,
     };
-    let usdc_units = gift_units + fee_units;
+    let mut usdc_units = gift_units + fee_units;
     // Paid from Spendable only. Short there, the error says what Trading holds, so the app can offer
     // to move it back first.
     let base_cash = state
@@ -999,8 +1018,21 @@ pub(super) async fn send_quote(
     // The network fee: nothing when the wallet's ETH pays, else Relay's few cents. A bank payout's
     // address only exists once confirmed; Relay prices a same-chain payment the same either way.
     let fee_to = if bank.is_some() { &wallet } else { &recipient };
-    let (network_units, gas_units) = send_costs(&state, &wallet, fee_to, usdc_units).await?;
-    if base_cash < usdc_units + network_units + gas_units {
+    let (mut network_units, mut gas_units) =
+        send_costs(&state, &wallet, fee_to, usdc_units).await?;
+    let mut from_arc = false;
+    if base_cash < usdc_units + network_units + gas_units && bank.is_none() {
+        // Arc cash pays a friend or a link directly when it covers it (a bank payout still leaves
+        // from Base). A link paid this way is held on Arc and carries its own claim gas.
+        if let Some((reserve, gas)) = arc_costs(&wallet, link.is_some(), gift_units).await {
+            from_arc = true;
+            fee_units = reserve;
+            usdc_units = gift_units + reserve;
+            network_units = gas;
+            gas_units = 0;
+        }
+    }
+    if !from_arc && base_cash < usdc_units + network_units + gas_units {
         let trading = match solana.as_deref() {
             Some(owner) => markets::solana_cash(&state, owner).await,
             None => 0,
@@ -1045,6 +1077,7 @@ pub(super) async fn send_quote(
             network_units,
             gas_units,
             friend,
+            from_arc,
         },
     );
     // One fee: the bank payout charge and any network cost together. A first send's gas top-up is
@@ -1154,18 +1187,30 @@ async fn execute_send_inner(
         return Ok(Json(plan));
     }
     // From Spendable only: the cash is never moved over from Trading behind the user's back.
-    let (intent_id, transactions, fee, gas) = spend_plan(
-        &state,
-        user.user_id.clone(),
-        &quote.sender_wallet,
-        &quote.recipient_wallet,
-        quote.usdc_units,
-        quote.network_units,
-        quote.gas_units,
-        &quote.currency,
-        rate,
-    )
-    .await?;
+    let (intent_id, transactions, fee, gas) = if quote.from_arc {
+        let (intent_id, steps) = markets::plan_arc_transfer(
+            &state,
+            user.user_id.clone(),
+            quote.sender_wallet.clone(),
+            &quote.recipient_wallet,
+            quote.usdc_units,
+        )
+        .await?;
+        (intent_id, steps, quote.network_units, 0)
+    } else {
+        spend_plan(
+            &state,
+            user.user_id.clone(),
+            &quote.sender_wallet,
+            &quote.recipient_wallet,
+            quote.usdc_units,
+            quote.network_units,
+            quote.gas_units,
+            &quote.currency,
+            rate,
+        )
+        .await?
+    };
     // Relay's fee is at most the quoted one; the confirmation and receipt show exactly what leaves.
     let fee = (fee > 0).then_some(fee);
     // An Atlas Link is recorded once its plan exists (the escrow is its id; a repeat finds it).
@@ -1189,6 +1234,7 @@ async fn execute_send_inner(
                 request_id: None,
                 claimer: None,
                 settled: false,
+                chain: if quote.from_arc { "arc" } else { "" }.into(),
             })
             .await?;
         if !recorded {

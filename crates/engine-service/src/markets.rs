@@ -3479,9 +3479,10 @@ async fn chain_rpc(chain: &str, method: &str, params: Value) -> Result<Value, Ap
         .json()
         .await
         .map_err(unavailable)?;
-    body.get("result")
-        .cloned()
-        .ok_or_else(|| unavailable(format!("{chain} RPC omitted result")))
+    body.get("result").cloned().ok_or_else(|| {
+        let reason = body["error"]["message"].as_str().unwrap_or("no result");
+        unavailable(format!("{chain} RPC: {reason}"))
+    })
 }
 
 /// What moving `land` from Arc to Base costs: Circle's fee (burned on top) and the Arc gas the
@@ -3498,12 +3499,88 @@ pub(super) async fn arc_move_cost(land: u128) -> Result<(u128, u128), ApiError> 
         )
         .await
         .map_err(unavailable)?;
-    let price = arc_rpc("eth_gasPrice", json!([])).await?;
-    let wei = price
+    Ok((fee, arc_gas_units(arc_gas_price().await?)))
+}
+
+// Arc's gas price now, in wei of its USDC gas coin.
+async fn arc_gas_price() -> Result<u128, ApiError> {
+    arc_rpc("eth_gasPrice", json!([]))
+        .await?
         .as_str()
         .and_then(|p| u128::from_str_radix(p.trim_start_matches("0x"), 16).ok())
-        .ok_or_else(|| unavailable("Arc gas price"))?;
-    Ok((fee, arc_gas_units(wei)))
+        .filter(|p| *p > 0)
+        .ok_or_else(|| unavailable("Arc gas price"))
+}
+
+// Gas for one USDC transfer on Arc, with room (one costs about 40k).
+const ARC_TRANSFER_GAS: u128 = 80_000;
+
+/// The most one USDC transfer on Arc costs in gas now, in cash units (the price with half again
+/// for it moving). About a fifth of a cent; paid from the sender's own Arc cash.
+pub(super) async fn arc_transfer_cost() -> Result<u128, ApiError> {
+    let price = arc_gas_price().await?;
+    Ok((price + price / 2)
+        .saturating_mul(ARC_TRANSFER_GAS)
+        .div_ceil(1_000_000_000_000)
+        .max(1_000))
+}
+
+/// What an Atlas Link held on Arc carries for its claim: the escrow pays its own claim gas from
+/// it (the bridge allows up to twice the base fee plus a tip on 80k gas), and the claimer keeps
+/// whatever isn't spent. Paid by the sender.
+pub(super) async fn arc_claim_reserve() -> Result<u128, ApiError> {
+    Ok(arc_transfer_cost().await?.saturating_mul(2).max(5_000))
+}
+
+/// The user's Arc wallet paying `amount` USDC to `to`: one transfer, its gas paid from the same
+/// cash. Done once it lands.
+pub(super) async fn plan_arc_transfer(
+    state: &AppState,
+    owner: String,
+    evm: String,
+    to: &str,
+    amount: u128,
+) -> Result<(String, Vec<Value>), ApiError> {
+    if !looks_like_evm_address(to) || amount == 0 {
+        return Err(bad("Couldn't send from your Arc cash"));
+    }
+    let data = format!(
+        "0xa9059cbb{:0>64}{amount:064x}",
+        to[2..].to_ascii_lowercase()
+    );
+    let usdc = engine_execution::cctp::ARC_USDC;
+    let step = json!({"chain":"arc","chainId":ARC_CHAIN_ID,"to":usdc,"data":data,"value":"0"});
+    let intent_id = state
+        .markets
+        .register_txs(owner, evm, "arc", vec![(usdc.to_string(), data)], false)
+        .await?;
+    Ok((intent_id, vec![step]))
+}
+
+/// Whether an Arc transaction has landed: Some(true) succeeded, Some(false) reverted, None not yet
+/// (or unknown to the node).
+pub(super) async fn arc_tx_landed(hash: &str) -> Result<Option<bool>, ApiError> {
+    let receipt = arc_rpc("eth_getTransactionReceipt", json!([hash])).await?;
+    if receipt.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(receipt["status"].as_str() == Some("0x1")))
+}
+
+/// Whether Arc's node knows the transaction at all (pending or landed).
+pub(super) async fn arc_tx_known(hash: &str) -> Result<bool, ApiError> {
+    Ok(!arc_rpc("eth_getTransactionByHash", json!([hash]))
+        .await?
+        .is_null())
+}
+
+/// Sends a signed Arc transaction; its hash.
+pub(super) async fn arc_broadcast(raw: &str) -> Result<String, ApiError> {
+    arc_rpc("eth_sendRawTransaction", json!([raw]))
+        .await?
+        .as_str()
+        .map(str::to_string)
+        .ok_or_else(|| unavailable("Arc didn't take the transaction"))
 }
 
 // The newest `count` deposits to a Relay address: all paid out (true), one sent back (false), or
@@ -3652,6 +3729,12 @@ async fn arc_status(
             }
             None => return Ok(status),
         }
+    } else if status.state == "pending"
+        && current.expected.last().map(|(to, _)| to.as_str())
+            != Some(engine_execution::cctp::TOKEN_MESSENGER)
+    {
+        // A plain payment on Arc: done once it has landed.
+        status.state = "filled".into();
     } else if status.state == "pending" {
         let burn = status.tx_ids.last().cloned().unwrap_or_default();
         let cctp = CCTP

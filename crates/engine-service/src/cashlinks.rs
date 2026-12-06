@@ -6,6 +6,8 @@
 //! authorization paying the escrow out through Relay to their cheapest supported cash wallet,
 //! without reducing the promised gift principal. The sender
 //! can take it back the same way, and after 30 days only the sender can.
+//! A link paid from Arc cash is held on Arc instead: the claim is one USDC transfer from the escrow
+//! to the claimer's own wallet, its gas paid from the reserve the sender added.
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::{json, Value};
@@ -69,6 +71,9 @@ pub(super) struct Link {
     pub(super) claimer: Option<String>,
     #[serde(default)]
     pub(super) settled: bool,
+    // Where the escrow holds it: "arc", or empty for Base (every link made before Arc).
+    #[serde(default)]
+    pub(super) chain: String,
 }
 
 #[derive(Clone)]
@@ -180,7 +185,7 @@ impl LinkStore {
         if let Some(pg) = &self.postgres {
             let changed = pg
                 .execute(
-                    "UPDATE atlas_cashlinks SET state=$2, payload=$3 WHERE escrow=$1 AND ('{\"claim_started_ms\":0,\"request_id\":null,\"claimer\":null,\"settled\":false}'::jsonb || payload::jsonb)=$4::text::jsonb",
+                    "UPDATE atlas_cashlinks SET state=$2, payload=$3 WHERE escrow=$1 AND ('{\"claim_started_ms\":0,\"request_id\":null,\"claimer\":null,\"settled\":false,\"chain\":\"\"}'::jsonb || payload::jsonb)=$4::text::jsonb",
                     &[&link.escrow, &link.state, &payload, &serde_json::to_string(from).map_err(internal)?],
                 )
                 .await
@@ -334,6 +339,19 @@ pub(super) async fn claim(
             "This link expired. The sender can take the money back.",
         ));
     }
+    if link.chain == "arc" {
+        return claim_on_arc(
+            &state,
+            &headers,
+            &body.secret,
+            link,
+            &user.user_id,
+            base,
+            sender,
+        )
+        .await
+        .map(Json);
+    }
     let held = state
         .markets
         .base
@@ -431,6 +449,123 @@ pub(super) async fn claim(
     Ok(Json(status_of(&done, "pending", None)))
 }
 
+// A link held on Arc: the bridge, given the secret, signs one USDC transfer from the escrow to the
+// signed-in person's own wallet (their Arc cash, part of Spendable), its gas paid from the claim
+// reserve the sender added. The engine sends it; status follows its hash.
+async fn claim_on_arc(
+    state: &AppState,
+    headers: &HeaderMap,
+    secret: &str,
+    link: Link,
+    user_id: &str,
+    wallet: Option<&str>,
+    sender: bool,
+) -> Result<markets::IntentStatus, ApiError> {
+    let wallet = wallet
+        .ok_or_else(|| conflict("Your account is still being set up. Try again in a moment."))?;
+    if app_balance::arc_cash(&link.escrow).await? == 0 {
+        return Err(conflict(
+            "The money for this link is still on its way. Try again in a minute.",
+        ));
+    }
+    let mut claiming = link.clone();
+    claiming.state = "claiming".into();
+    claiming.claim_started_ms = now_ms();
+    claiming.request_id = None;
+    claiming.claimer = Some(user_id.to_string());
+    claiming.settled = false;
+    if !state.links.transition(&link, &claiming).await? {
+        return Err(conflict("This link is already being claimed."));
+    }
+    let minimum = if sender { 0 } else { link.amount_units };
+    let signed = match sign_arc_payout(state, headers, secret, minimum).await {
+        Ok(signed) if signed.to.eq_ignore_ascii_case(wallet) => signed,
+        outcome => {
+            let mut open = link.clone();
+            open.state = "open".into();
+            let _ = state.links.transition(&claiming, &open).await;
+            return Err(match outcome {
+                Err(ArcRefusal::Costly(reason)) => {
+                    eprintln!("link {}: arc claim refused: {reason}", link.escrow);
+                    conflict("Claiming costs too much right now. Your gift hasn't moved; try again later.")
+                }
+                _ => (
+                    StatusCode::FORBIDDEN,
+                    "This link is incomplete or wrong. Ask the sender to share it again.".into(),
+                ),
+            });
+        }
+    };
+    // The hash is kept before it's sent: a lost answer follows it, never a second payout.
+    let mut sent = claiming.clone();
+    sent.request_id = Some(signed.hash.clone());
+    if !state.links.transition(&claiming, &sent).await? {
+        return Err(conflict("This link is already being claimed."));
+    }
+    if let Err((_, error)) = markets::arc_broadcast(&signed.raw).await {
+        eprintln!("link {}: arc claim send unresolved: {error}", link.escrow);
+        return Ok(status_of(&sent, "pending", None));
+    }
+    let mut done = sent.clone();
+    done.state = if sender { "cancelled" } else { "claimed" }.into();
+    state.links.transition(&sent, &done).await?;
+    Ok(status_of(&done, "pending", None))
+}
+
+struct ArcPayout {
+    to: String,
+    raw: String,
+    hash: String,
+}
+
+enum ArcRefusal {
+    // The secret isn't this link's, or the bridge is unavailable.
+    Refused,
+    // The escrow can't pay at least the gift with its gas now.
+    Costly(String),
+}
+
+async fn sign_arc_payout(
+    state: &AppState,
+    headers: &HeaderMap,
+    secret: &str,
+    minimum: u128,
+) -> Result<ArcPayout, ArcRefusal> {
+    let AuthMode::Privy { bridge_url, http } = &state.auth else {
+        return Err(ArcRefusal::Refused);
+    };
+    let token = headers
+        .get(axum::http::header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer "))
+        .ok_or(ArcRefusal::Refused)?;
+    let response = http
+        .post(format!("{bridge_url}/escrow/arc-payout"))
+        .json(&json!({"accessToken":token,"secret":secret,"minimum":minimum.to_string()}))
+        .send()
+        .await
+        .map_err(|_| ArcRefusal::Refused)?;
+    let status = response.status();
+    let body: Value = response.json().await.unwrap_or(Value::Null);
+    if status == StatusCode::CONFLICT {
+        return Err(ArcRefusal::Costly(
+            body["error"].as_str().unwrap_or("too costly").into(),
+        ));
+    }
+    let field = |name: &str| body[name].as_str().map(str::to_string);
+    match (
+        status.is_success(),
+        field("to"),
+        field("raw"),
+        field("hash"),
+    ) {
+        (true, Some(to), Some(raw), Some(hash)) if hash.len() == 66 && raw.starts_with("0x") => {
+            Ok(ArcPayout { to, raw, hash })
+        }
+        _ => Err(ArcRefusal::Refused),
+    }
+}
+
 // Money received lands in Spendable (the Base wallet), so Base pays out whenever it keeps the gift
 // whole; Solana (Trading) only when Base can't. Quotes always spend the full escrow so spare
 // delivery reserve reaches the recipient. Principal is USDC, not the displayed local-currency
@@ -512,8 +647,28 @@ pub(super) async fn status(
     let Some(request) = link.request_id.clone() else {
         return Ok(Json(status_of(&link, "pending", None)));
     };
-    Ok(Json(match state.relay_link.state(&request).await {
-        Ok(engine_execution::layerswap::SwapState::Completed) => {
+    // On Arc: the claim's own transfer says. One that never reached Arc reopens the link.
+    let landed = if link.chain == "arc" {
+        match markets::arc_tx_landed(&request).await? {
+            Some(true) => Some(true),
+            Some(false) => Some(false),
+            None if now_ms() > link.claim_started_ms + CLAIM_STALE_MS
+                && !markets::arc_tx_known(&request).await? =>
+            {
+                Some(false)
+            }
+            None => None,
+        }
+    } else {
+        match state.relay_link.state(&request).await {
+            Ok(engine_execution::layerswap::SwapState::Completed) => Some(true),
+            // Relay returns the money to the escrow.
+            Ok(engine_execution::layerswap::SwapState::Failed(_)) => Some(false),
+            _ => None,
+        }
+    };
+    Ok(Json(match landed {
+        Some(true) => {
             let mut done = link.clone();
             done.settled = true;
             done.state = if done.claimer.as_deref() == Some(done.owner.as_str()) {
@@ -525,8 +680,8 @@ pub(super) async fn status(
             let _ = state.links.transition(&link, &done).await?;
             status_of(&done, "filled", None)
         }
-        Ok(engine_execution::layerswap::SwapState::Failed(_)) => {
-            // Relay returns the money to the escrow: the link can be claimed again.
+        Some(false) => {
+            // The money is still in the escrow: the link can be claimed again.
             let mut open = link.clone();
             open.state = "open".into();
             open.request_id = None;
@@ -542,7 +697,7 @@ pub(super) async fn status(
                 ),
             )
         }
-        _ => status_of(&link, "pending", None),
+        None => status_of(&link, "pending", None),
     }))
 }
 
@@ -566,6 +721,7 @@ mod tests {
             request_id: None,
             claimer: None,
             settled: false,
+            chain: String::new(),
         }
     }
 
