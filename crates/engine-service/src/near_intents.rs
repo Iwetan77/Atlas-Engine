@@ -2553,7 +2553,7 @@ fn short_units(amount: &str) -> String {
 }
 
 // "9WzD…AWWM": an address short enough for a summary line.
-fn short_address(address: &str) -> String {
+pub(super) fn short_address(address: &str) -> String {
     if address.len() <= 14 {
         return address.into();
     }

@@ -375,6 +375,40 @@ impl RelayClient {
         checked(self.with_key(self.http.get(url)).send().await?).await
     }
 
+    /// Pays exactly `usdc` of Celo USDC from Base cash into `calls` that Relay's receiver on Celo
+    /// runs in order (a Mento swap paying someone else). One authorization, no CELO for anyone;
+    /// what's left over or refunded goes back to `evm`.
+    pub async fn base_to_celo_calls(
+        &self,
+        evm: &str,
+        usdc: u128,
+        calls: &[(String, String)],
+    ) -> Result<GaslessMove, RelayError> {
+        let url = self
+            .base
+            .join("quote/v2")
+            .map_err(|_| RelayError::InvalidResponse("URL"))?;
+        let txs: Vec<Value> = calls
+            .iter()
+            .map(|(to, data)| json!({"to":to,"value":"0","data":data}))
+            .collect();
+        let response = self
+            .with_key(self.http.post(url))
+            .json(&json!({
+                "user":evm,"recipient":evm,"refundTo":evm,
+                "originChainId":BASE_CHAIN_ID,"destinationChainId":CELO_CHAIN_ID,
+                "originCurrency":BASE_USDC.to_ascii_lowercase(),"destinationCurrency":CELO_USDC,
+                "amount":usdc.to_string(),"tradeType":"EXACT_OUTPUT","usePermit":true,
+                "slippageTolerance":"50","txs":txs
+            }))
+            .send()
+            .await?;
+        let body = checked(response).await?;
+        let moved = parse_gasless_move(&body, evm, celo_dest(evm), Exact::Out(usdc))?;
+        celo_calls_match(&body, usdc, calls)?;
+        Ok(moved)
+    }
+
     pub async fn arc_to_base(&self, evm: &str, out: u128) -> Result<ArcMove, RelayError> {
         self.arc_move(evm, base_dest(evm), out).await
     }
@@ -629,6 +663,61 @@ fn units(value: &Value) -> Option<u128> {
 }
 
 // Whether Relay's quote lands USDC at `dest`.
+// Relay's receiver on Celo, which is handed the USDC and runs the calls.
+const CELO_CALLER: &str = "0x0729e2a4716d9f7dd17858d5d504426d228697f7";
+
+// The order pays exactly `usdc` of Celo USDC to Relay's receiver there, and runs exactly `calls`.
+fn celo_calls_match(
+    body: &Value,
+    usdc: u128,
+    calls: &[(String, String)],
+) -> Result<(), RelayError> {
+    let invalid = RelayError::InvalidResponse;
+    let output = &body["protocol"]["v2"]["orderData"]["output"];
+    let [payment] = output["payments"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+    else {
+        return Err(invalid("one payment"));
+    };
+    if output["chainId"] != "celo"
+        || text(&payment["recipient"]) != CELO_CALLER
+        || text(&payment["currency"]) != CELO_USDC.to_ascii_lowercase()
+        || units(&payment["minimumAmount"]) != Some(usdc)
+    {
+        return Err(invalid("not this payment on Celo"));
+    }
+    let quoted: Vec<String> = output["calls"]
+        .as_array()
+        .ok_or(invalid("calls"))?
+        .iter()
+        .map(text)
+        .collect();
+    let wanted: Vec<String> = calls
+        .iter()
+        .map(|(to, data)| encoded_call(to, data))
+        .collect();
+    if quoted != wanted {
+        return Err(invalid("calls differ from the plan"));
+    }
+    Ok(())
+}
+
+// A call as Relay's order lists it: the target, an offset, the value (0), then the calldata.
+fn encoded_call(to: &str, data: &str) -> String {
+    let bytes = data.trim_start_matches("0x").to_ascii_lowercase();
+    let padded = format!("{bytes:0<width$}", width = bytes.len().div_ceil(64) * 64);
+    format!(
+        "0x{:0>64}{:064x}{:064x}{:064x}{:064x}{padded}",
+        to.trim_start_matches("0x").to_ascii_lowercase(),
+        0x60,
+        0,
+        0x20,
+        bytes.len() / 2
+    )
+}
+
 fn lands_at(details: &Value, dest: Dest<'_>) -> bool {
     let out = &details["currencyOut"]["currency"];
     let recipient = details["recipient"].as_str().unwrap_or_default();
@@ -1323,6 +1412,35 @@ mod tests {
             serde_json::from_str(include_str!("fixtures/relay-base-arc.json")).unwrap();
         let evm = body["details"]["recipient"].as_str().unwrap();
         assert!(parse_gasless_move(&body, evm, arc_dest(evm), Exact::Out(1_000_000)).is_ok());
+    }
+
+    #[test]
+    fn a_celo_payout_runs_exactly_the_planned_swap() {
+        let body: Value =
+            serde_json::from_str(include_str!("fixtures/relay-celo-mento.json")).unwrap();
+        let evm = "0x1111111111111111111111111111111111111111";
+        let calls = vec![
+            (
+                CELO_USDC.to_ascii_lowercase(),
+                "0x095ea7b30000000000000000000000004861840c2efb2b98312b0ae34d86fd73e8f9b6f6000000000000000000000000000000000000000000000000000000000098e4a0".to_string(),
+            ),
+            (
+                "0x4861840c2efb2b98312b0ae34d86fd73e8f9b6f6".to_string(),
+                include_str!("fixtures/mento-kes-swap.txt").trim().to_string(),
+            ),
+        ];
+        let moved = parse_gasless_move(&body, evm, celo_dest(evm), Exact::Out(10_020_000)).unwrap();
+        assert_eq!(moved.amount_in_units, 10_059_488);
+        celo_calls_match(&body, 10_020_000, &calls).unwrap();
+        // A different recipient in the swap, a different amount, or a dropped call: refused.
+        let mut other = calls.clone();
+        other[1].1 = other[1].1.replace(
+            "2222222222222222222222222222222222222222",
+            "3333333333333333333333333333333333333333",
+        );
+        assert!(celo_calls_match(&body, 10_020_000, &other).is_err());
+        assert!(celo_calls_match(&body, 10_000_000, &calls).is_err());
+        assert!(celo_calls_match(&body, 10_020_000, &calls[..1]).is_err());
     }
 
     #[test]

@@ -23,7 +23,9 @@ const UPDATE_FOR_BALANCES: &str = "Update Atlas to keep trading and sending.";
 // bring money in, so they work the same for every app, as do adding money, moves and closes.
 fn pays_from_a_balance(path: &str, body: &Value) -> bool {
     match path {
-        "/v1/sends/quote" | "/v1/perps/quotes" | "/v1/withdrawals/quote" => true,
+        "/v1/sends/quote" | "/v1/perps/quotes" | "/v1/withdrawals/quote" | "/v1/payouts/quote" => {
+            true
+        }
         "/v1/quotes" | "/v1/predictions/quotes" => body["side"] == "buy",
         "/v1/earn/quotes" => body["action"] == "deposit",
         _ => false,
