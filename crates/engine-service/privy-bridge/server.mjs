@@ -1,5 +1,5 @@
 import {notificationKeys,sendWebNotification} from './notifications.mjs';
-import {handle as predictions,availability as predictionAvailability} from './polymarket.mjs';
+import {handle as predictions,availability as predictionAvailability,feed as predictionFeed} from './polymarket.mjs';
 function approvalFailure(error,fallback){const reason=error.message??fallback;return error.maybeSent||error.sent?.length?reason:reason+'; nothing was sent';}
 import {DeviceApprovals,deviceSign} from './device-approval.mjs';
 import {coinBalance,walletBalances} from './sui-swap.mjs';
@@ -173,6 +173,12 @@ const server = createServer(async (request, response) => {
     const userId = claims.userId ?? claims.user_id;
     if (typeof userId !== 'string' || !userId.startsWith('did:privy:')) {
       throw new Error('invalid identity');
+    }
+    // For you is the same for everyone in a region: no account lookup to wait on.
+    if (predictionRoute === 'feed') {
+      try { send(response, 200, await predictionFeed(input)); }
+      catch (error) { send(response, 409, {error: error.message ?? 'Predictions unavailable'}); }
+      return;
     }
     const userJwt = accessToken; // Scope binding only; never passed to a wallet signing call.
     let user;
