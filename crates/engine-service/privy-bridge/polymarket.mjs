@@ -123,9 +123,19 @@ export function eventView(e,topic){
  return {eventId:String(e.id),title:e.title,topic,iconUrl:e.icon||e.image||markets[0].iconUrl,endDate:e.endDate??null,
   volumeUsd:String(Number(e.volume24hr??0)),marketCount:all.length,markets};
 }
+// Served at once from the last copy: one older than a minute is refreshed in the background by the
+// request that finds it (one refresh at a time per region), so nobody waits on Polymarket's few
+// seconds and nothing polls it while nobody is looking. Past 15 minutes the copy is too old to show.
+const refreshing=new Map();
 export async function feed({country=null}={}){
- const where=region(country),held=feeds.get(where);
- if(held&&Date.now()-held.at<60000)return held.value;
+ const where=region(country),held=feeds.get(where),age=held?Date.now()-held.at:Infinity;
+ if(age<60000)return held.value;
+ if(!refreshing.has(where))refreshing.set(where,buildFeed(where,country).finally(()=>refreshing.delete(where)));
+ const fresh=refreshing.get(where);
+ if(age<15*60000){fresh.catch(()=>{});return held.value;}
+ return fresh;
+}
+async function buildFeed(where,country){
  const list=tag=>request('gamma','/events?closed=false&active=true&order=volume24hr&ascending=false&limit='+(tag?'15&tag_slug='+tag:'60'));
  const [main,...local]=await Promise.allSettled([list(null),...LOCAL_TAGS[where].map(list)]);
  if(main.status!=='fulfilled')throw main.reason;
