@@ -4630,7 +4630,7 @@ pub(super) async fn prepare_base_topup(state: &AppState, evm: &str) -> Result<Ba
             evm,
             BASE_GAS_REFILL_USDC,
             nonce,
-            now() / 1000 + 180,
+            now() / 1000 + engine_execution::cow::PERMIT_SECS,
         )),
         order: None,
     })
@@ -4685,7 +4685,7 @@ pub(super) async fn advance_base_topup(
     topup.order = Some(
         state
             .cow
-            .gas_order(evm, BASE_GAS_REFILL_USDC, &app_data)
+            .gas_order(evm, BASE_GAS_REFILL_USDC, &app_data, deadline)
             .await
             .map_err(|e| e.to_string())?,
     );

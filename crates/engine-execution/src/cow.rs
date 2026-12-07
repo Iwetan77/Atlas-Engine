@@ -22,6 +22,13 @@ const PERMIT_SELECTOR: &str = "d505accf";
 const PERMIT_GAS: &str = "80000";
 // An order stays open this long.
 const ORDER_SECS: u64 = 20 * 60;
+/// How long the USDC permit inside the order's hook stays valid: the order's life plus time to
+/// sign it. A solver that settles after the permit's deadline can't take the USDC, so the order
+/// could never fill; an order always closes a minute before its permit does.
+pub const PERMIT_SECS: u64 = ORDER_SECS + 5 * 60;
+const PERMIT_MARGIN: u64 = 60;
+// Less open time than this isn't worth placing: solvers take a few minutes on a small order.
+const MIN_OPEN_SECS: u64 = 5 * 60;
 
 #[derive(Debug, thiserror::Error)]
 pub enum CowError {
@@ -149,12 +156,14 @@ impl CowClient {
     }
 
     /// Prices selling `sell_units` USDC for ETH to `owner` (the permit hook's gas included) and
-    /// returns the order to sign, accepting 2% less ETH than quoted.
+    /// returns the order to sign, accepting 2% less ETH than quoted. The order closes before the
+    /// permit in its hook does (`permit_deadline`, unix seconds).
     pub async fn gas_order(
         &self,
         owner: &str,
         sell_units: u128,
         app_data: &str,
+        permit_deadline: u64,
     ) -> Result<GasOrder, CowError> {
         let owner = owner.to_ascii_lowercase();
         let hash = app_data_hash(app_data);
@@ -174,7 +183,15 @@ impl CowClient {
             .send()
             .await?;
         let body = checked(response).await?;
-        parse_gas_quote(&body, &owner, sell_units, app_data, &hash, unix_now())
+        parse_gas_quote(
+            &body,
+            &owner,
+            sell_units,
+            app_data,
+            &hash,
+            unix_now(),
+            permit_deadline,
+        )
     }
 
     /// Places the signed order; returns its id.
@@ -240,6 +257,7 @@ fn parse_gas_quote(
     app_data: &str,
     app_data_hash: &str,
     now: u64,
+    permit_deadline: u64,
 ) -> Result<GasOrder, CowError> {
     let invalid = CowError::InvalidResponse;
     let quote = &body["quote"];
@@ -262,11 +280,15 @@ fn parse_gas_quote(
     let buy = units(&quote["buyAmount"])
         .filter(|b| *b > 0)
         .ok_or(invalid("buy amount"))?;
+    let valid_to = (now + ORDER_SECS).min(permit_deadline.saturating_sub(PERMIT_MARGIN));
+    if valid_to < now + MIN_OPEN_SECS {
+        return Err(invalid("the permit expires too soon"));
+    }
     Ok(GasOrder {
         owner: owner.into(),
         sell_units,
         buy_wei: buy * 98 / 100,
-        valid_to: now + ORDER_SECS,
+        valid_to,
         app_data: app_data.into(),
         app_data_hash: app_data_hash.into(),
     })
@@ -306,7 +328,7 @@ mod tests {
         let body = json!({"quote":{"sellToken":"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
             "buyToken":"0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","receiver":OWNER,"sellAmount":"496426",
             "buyAmount":"184811366693731","feeAmount":"3574","kind":"sell"}});
-        let order = parse_gas_quote(&body, OWNER, 500_000, "{}", "0xab", 1_000).unwrap();
+        let order = parse_gas_quote(&body, OWNER, 500_000, "{}", "0xab", 1_000, u64::MAX).unwrap();
         assert_eq!(order.sell_units, 500_000);
         assert_eq!(order.buy_wei, 184_811_366_693_731 * 98 / 100);
         assert_eq!(order.valid_to, 1_000 + ORDER_SECS);
@@ -316,11 +338,11 @@ mod tests {
         assert_eq!(typed["domain"]["verifyingContract"], SETTLEMENT);
         let mut elsewhere = body.clone();
         elsewhere["quote"]["receiver"] = json!("0x0000000000000000000000000000000000000001");
-        assert!(parse_gas_quote(&elsewhere, OWNER, 500_000, "{}", "0xab", 1).is_err());
+        assert!(parse_gas_quote(&elsewhere, OWNER, 500_000, "{}", "0xab", 1, u64::MAX).is_err());
         let mut other = body.clone();
         other["quote"]["buyToken"] = json!("0x4200000000000000000000000000000000000006");
-        assert!(parse_gas_quote(&other, OWNER, 500_000, "{}", "0xab", 1).is_err());
-        assert!(parse_gas_quote(&body, OWNER, 600_000, "{}", "0xab", 1).is_err());
+        assert!(parse_gas_quote(&other, OWNER, 500_000, "{}", "0xab", 1, u64::MAX).is_err());
+        assert!(parse_gas_quote(&body, OWNER, 600_000, "{}", "0xab", 1, u64::MAX).is_err());
     }
 
     #[test]
@@ -332,9 +354,59 @@ mod tests {
                 "sellAmount":sell.to_string(),"buyAmount":"28000000000000",
                 "feeAmount":fee.to_string(),"kind":"sell"}})
         };
-        assert!(parse_gas_quote(&quote(71_600, 3_400), OWNER, 75_000, "{}", "0xab", 1).is_ok());
-        assert!(parse_gas_quote(&quote(65_000, 10_000), OWNER, 75_000, "{}", "0xab", 1).is_ok());
-        assert!(parse_gas_quote(&quote(64_999, 10_001), OWNER, 75_000, "{}", "0xab", 1).is_err());
+        assert!(parse_gas_quote(
+            &quote(71_600, 3_400),
+            OWNER,
+            75_000,
+            "{}",
+            "0xab",
+            1,
+            u64::MAX
+        )
+        .is_ok());
+        assert!(parse_gas_quote(
+            &quote(65_000, 10_000),
+            OWNER,
+            75_000,
+            "{}",
+            "0xab",
+            1,
+            u64::MAX
+        )
+        .is_ok());
+        assert!(parse_gas_quote(
+            &quote(64_999, 10_001),
+            OWNER,
+            75_000,
+            "{}",
+            "0xab",
+            1,
+            u64::MAX
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn the_order_closes_before_its_permit() {
+        // 7 Dec 2026: a 3-minute permit inside a 20-minute order; no solver came in time, and
+        // after minute three none could.
+        let body = json!({"quote":{"sellToken":"0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "buyToken":"0xeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee","receiver":OWNER,
+            "sellAmount":"73159","buyAmount":"50976574915168","feeAmount":"1841","kind":"sell"}});
+        let fresh = parse_gas_quote(
+            &body,
+            OWNER,
+            75_000,
+            "{}",
+            "0xab",
+            1_000,
+            1_000 + PERMIT_SECS,
+        );
+        assert_eq!(fresh.unwrap().valid_to, 1_000 + ORDER_SECS);
+        let signed_late = parse_gas_quote(&body, OWNER, 75_000, "{}", "0xab", 1_000, 1_000 + 600);
+        assert_eq!(signed_late.unwrap().valid_to, 1_000 + 600 - PERMIT_MARGIN);
+        assert!(parse_gas_quote(&body, OWNER, 75_000, "{}", "0xab", 1_000, 1_000 + 180).is_err());
+        assert!(PERMIT_SECS > ORDER_SECS + PERMIT_MARGIN);
     }
 
     // Network: a real quote with a (dummy-signed) permit hook. Nothing is placed.
@@ -345,7 +417,10 @@ mod tests {
         let client = CowClient::new().unwrap();
         let sig = format!("0x{}{}1b", "11".repeat(32), "22".repeat(32));
         let app_data = permit_app_data(OWNER, 500_000, unix_now() + 3600, &sig).unwrap();
-        let order = client.gas_order(OWNER, 500_000, &app_data).await.unwrap();
+        let order = client
+            .gas_order(OWNER, 500_000, &app_data, unix_now() + 3600)
+            .await
+            .unwrap();
         println!("{order:?}");
         assert!(order.buy_wei > 0);
     }
