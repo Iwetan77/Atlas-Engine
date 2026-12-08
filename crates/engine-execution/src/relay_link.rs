@@ -2165,6 +2165,29 @@ mod tests {
         );
     }
 
+    // A wallet withdrawal from Base cash with no ETH: Relay delivers exactly the deposit to an
+    // address the engine only learns at confirmation (the fee quote stands in a placeholder), as one
+    // signature. 8 Dec 2026: $0.0237 fee on $1.06 and on $20. Nothing is signed or sent.
+    // cargo test -p engine-execution live_relay_withdrawal -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn live_relay_withdrawal_deposit_needs_no_eth() {
+        let client = RelayClient::new(std::env::var("RELAY_API_KEY").ok()).unwrap();
+        let owner = "0x1b3f69a97d8918532f5f338a72fa7d5fd06d9106";
+        let moved = client
+            .base_to_base(
+                owner,
+                "0x000000000000000000000000000000000000dEaD",
+                1_062_423,
+            )
+            .await
+            .unwrap();
+        assert_eq!(moved.amount_out_units, 1_062_423);
+        let fee = moved.amount_in_units - 1_062_423;
+        assert!(fee > 0 && fee < 200_000, "fee {fee}");
+        println!("Base cash → deposit, no ETH: fee {fee} units; nothing signed or sent");
+    }
+
     // Network: a real quote (nothing moves without the signature).
     // cargo test -p engine-execution live_relay -- --ignored --nocapture
     #[tokio::test]

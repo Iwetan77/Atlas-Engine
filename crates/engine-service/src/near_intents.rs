@@ -325,6 +325,10 @@ struct StoredIntent {
     // Cash leaving Atlas as a coin for someone else's wallet: not a buy, so nothing for the trade book.
     #[serde(default)]
     withdraw: Option<Withdrawal>,
+    // Base cash with no ETH for gas: Relay delivers the deposit to 1Click (its solver pays the gas
+    // out of the cash), signed as one USDC authorization. Nothing waits on a gas top-up.
+    #[serde(default)]
+    base_relay: Option<BaseRelay>,
     // A NEAR sale waiting on NEAR for its network fee: this intent first buys that NEAR from the
     // user's cash; once it lands, the intent becomes this sale (stage sign, signed via /next).
     #[serde(default)]
@@ -352,6 +356,12 @@ struct PendingSale {
     sale: Option<SuiSale>,
 }
 #[derive(Clone, Serialize, Deserialize)]
+struct BaseRelay {
+    request_id: String,
+    typed_data: Value,
+    api: String,
+}
+#[derive(Clone, Serialize, Deserialize)]
 struct Withdrawal {
     network: String,
     address: String,
@@ -364,6 +374,8 @@ struct WithdrawQuote {
     wallet: String,
     from_solana: bool,
     relayed: bool,
+    // Base cash Relay delivers because the wallet can't pay its own gas.
+    base_relay: bool,
     network_fee: u128,
     option: &'static DepositOption,
     token: Token,
@@ -2377,6 +2389,47 @@ fn withdraw_cost(input: u128, receive: u128) -> Result<u128, ApiError> {
 
 // Pick cash against the full quoted debit, not just the payout. If that changes the origin, re-quote it.
 #[allow(clippy::too_many_arguments)]
+// Somewhere a quote stands in for 1Click's deposit address, which only the confirmation gets: the
+// fee Relay charges to deliver on Base doesn't depend on who receives it.
+const RELAY_FEE_PROBE: &str = "0x000000000000000000000000000000000000dEaD";
+
+// Which cash pays a withdrawal: (wallet, from Solana, network fee, 1Click origin, Relay delivers).
+// Base cash in a wallet that can't pay its own gas goes through Relay, whose solver pays the gas out
+// of the cash: no gas top-up to wait on. If Relay doesn't answer, the usual route decides.
+async fn withdraw_from(
+    state: &AppState,
+    user: &app_balance::VerifiedWallets,
+    amount: u128,
+    currency: &str,
+    rate: u128,
+) -> Result<(String, bool, u128, &'static str, bool), ApiError> {
+    if let Some(evm) = user.evm_wallet.as_deref().filter(|w| is_evm(w)) {
+        if !markets::wallet_pays_gas(state, evm).await {
+            let cash = state
+                .markets
+                .base
+                .balance_of(BASE_USDC, evm)
+                .await
+                .unwrap_or(0);
+            if cash >= amount {
+                if let Ok(moved) = state
+                    .relay_link
+                    .base_to_base(evm, RELAY_FEE_PROBE, amount)
+                    .await
+                {
+                    if cash >= moved.amount_in_units {
+                        let fee = markets::fee_room(moved.amount_in_units.saturating_sub(amount));
+                        return Ok((evm.into(), false, fee, BASE_USDC_1CLICK, true));
+                    }
+                }
+            }
+        }
+    }
+    let (wallet, from_solana, fee, origin) =
+        pay_from(state, user, amount, currency, rate, Pocket::Spendable).await?;
+    Ok((wallet, from_solana, fee, origin, false))
+}
+
 async fn withdraw_route(
     state: &AppState,
     user: &app_balance::VerifiedWallets,
@@ -2393,17 +2446,17 @@ async fn withdraw_route(
         bool,
         u128,
         &'static str,
+        bool,
         engine_execution::near_intents::Quote,
     ),
     ApiError,
 > {
-    let mut funding = pay_from(
+    let mut funding = withdraw_from(
         state,
         user,
         receive.saturating_add(withdraw_fee(receive)),
         currency,
         rate,
-        Pocket::Spendable,
     )
     .await?;
     let units = output.to_string();
@@ -2428,9 +2481,13 @@ async fn withdraw_route(
         let input = withdraw_input(&q, output, None)?;
         withdraw_cost(input, receive)?;
         markets::check_limits(input, currency, rate)?;
-        let checked = pay_from(state, user, input, currency, rate, Pocket::Spendable).await?;
-        if checked.0 == funding.0 && checked.1 == funding.1 && checked.3 == funding.3 {
-            return Ok((checked.0, checked.1, checked.2, checked.3, q));
+        let checked = withdraw_from(state, user, input, currency, rate).await?;
+        if checked.0 == funding.0
+            && checked.1 == funding.1
+            && checked.3 == funding.3
+            && checked.4 == funding.4
+        {
+            return Ok((checked.0, checked.1, checked.2, checked.3, checked.4, q));
         }
         funding = checked;
     }
@@ -2493,7 +2550,7 @@ pub(super) async fn withdraw_quote(
             ))
         })?;
     let output = withdraw_units(amount, &token, option.dollar)?;
-    let (wallet, from_solana, network_fee, origin, q) = withdraw_route(
+    let (wallet, from_solana, network_fee, origin, base_relay, q) = withdraw_route(
         &state, &user, option, output, amount, &address, &fee_to, &currency, rate,
     )
     .await?;
@@ -2510,6 +2567,7 @@ pub(super) async fn withdraw_quote(
             wallet,
             from_solana,
             relayed: from_solana && origin == BASE_USDC_1CLICK,
+            base_relay,
             network_fee,
             option,
             token: token.clone(),
@@ -2614,15 +2672,24 @@ pub(super) async fn withdraw_execute(
         return Err(conflict("quote already used; request a fresh quote"));
     }
     let rate = app_balance::fx_rate(&stored.currency).await?;
-    let gas_topup = deposit_ready(
-        &state,
-        &stored.wallet,
-        stored.from_solana,
-        stored.amount,
-        &stored.currency,
-    )
-    .await?;
-    let deadline = deadline_utc(if gas_topup { 20 * 60 } else { 240 });
+    // Relay delivers for a wallet that can't pay its gas: no top-up to fill first.
+    let gas_topup = !stored.base_relay
+        && deposit_ready(
+            &state,
+            &stored.wallet,
+            stored.from_solana,
+            stored.amount,
+            &stored.currency,
+        )
+        .await?;
+    // Relay's delivery takes seconds; the room is for signing on the phone first.
+    let deadline = deadline_utc(if gas_topup {
+        20 * 60
+    } else if stored.base_relay {
+        10 * 60
+    } else {
+        240
+    });
     let units = stored.minimum_out.to_string();
     let origin = if stored.from_solana && !stored.relayed {
         SOLANA_USDC_1CLICK
@@ -2650,6 +2717,60 @@ pub(super) async fn withdraw_execute(
     let deposit = fresh
         .deposit_address
         .ok_or_else(|| venue("1Click omitted deposit address"))?;
+    let (planned, base_relay, network_fee) = if stored.base_relay {
+        if fresh.deposit_memo.is_some() || !is_evm(&deposit) {
+            return Err(venue("1Click returned an unsupported deposit destination"));
+        }
+        // Exactly the deposit lands at 1Click; Relay's fee comes on top, never more than quoted.
+        let moved =
+            markets::base_gasless_payment(&state, &stored.wallet, &deposit, stored.amount).await?;
+        let fee = moved.amount_in_units.saturating_sub(stored.amount);
+        if fee > stored.network_fee {
+            return Err(conflict("The network fee changed. Request a fresh quote."));
+        }
+        let cash = state
+            .markets
+            .base
+            .balance_of(BASE_USDC, &stored.wallet)
+            .await
+            .map_err(venue)?;
+        if cash < moved.amount_in_units {
+            return Err(markets::not_enough_spendable(
+                cash,
+                0,
+                &stored.currency,
+                rate,
+            ));
+        }
+        let steps = DepositSteps {
+            expected_to: deposit.to_ascii_lowercase(),
+            expected_data: String::new(),
+            transactions: vec![gasless::step(&moved.typed_data, "base")],
+            gas_request_id: None,
+            topup: None,
+            sol_topup: 0,
+            relay_fee: Some(fee),
+        };
+        let leg = BaseRelay {
+            request_id: moved.request_id,
+            typed_data: moved.typed_data,
+            api: moved.api,
+        };
+        (steps, Some(leg), fee)
+    } else {
+        let steps = deposit_steps(
+            &state,
+            &stored.wallet,
+            stored.from_solana,
+            stored.relayed,
+            gas_topup,
+            &deposit,
+            fresh.deposit_memo.as_deref(),
+            stored.amount,
+        )
+        .await?;
+        (steps, None, stored.network_fee)
+    };
     let DepositSteps {
         expected_to,
         expected_data,
@@ -2658,17 +2779,7 @@ pub(super) async fn withdraw_execute(
         topup,
         sol_topup: _,
         relay_fee: _,
-    } = deposit_steps(
-        &state,
-        &stored.wallet,
-        stored.from_solana,
-        stored.relayed,
-        gas_topup,
-        &deposit,
-        fresh.deposit_memo.as_deref(),
-        stored.amount,
-    )
-    .await?;
+    } = planned;
     let intent_id = id("intent");
     let expires = now() + 120_000;
     state
@@ -2719,6 +2830,7 @@ pub(super) async fn withdraw_execute(
                     address: stored.address.clone(),
                     fee: stored.fee,
                 }),
+                base_relay,
             },
         )
         .await?;
@@ -2731,15 +2843,15 @@ pub(super) async fn withdraw_execute(
         json!({"label":"Network","value":stored.option.label}),
         json!({"label":"They receive","value":markets::say_money(stored.receive, &stored.currency, rate)}),
         json!({"label":"In coins","value":format!("{get} {}", stored.option.asset)}),
-        json!({"label":"Fee","value":markets::say_money(stored.fee + stored.network_fee,&stored.currency,rate)}),
-        json!({"label":"Total from cash","value":markets::say_money(stored.amount + stored.network_fee,&stored.currency,rate)}),
+        json!({"label":"Fee","value":markets::say_money(stored.fee + network_fee,&stored.currency,rate)}),
+        json!({"label":"Total from cash","value":markets::say_money(stored.amount + network_fee,&stored.currency,rate)}),
     ];
     let plan = json!({"intentId":intent_id,"kind":"withdraw","summary":summary,
         "transactions":steps,"expiresAtUnixMs":expires});
     let mut receipt = transactions::Receipt::plan(&user.user_id, &plan);
     receipt.symbol = stored.option.asset.into();
     receipt.icon_url = Some(stored.option.asset_icon.into());
-    receipt.usdc_units = Some((stored.amount + stored.network_fee).to_string());
+    receipt.usdc_units = Some((stored.amount + network_fee).to_string());
     receipt.title = transactions::title(&receipt.kind, &receipt.symbol);
     state.history.put(&receipt).await?;
     Ok(Json(plan))
@@ -5855,6 +5967,7 @@ async fn execute_monad_sale(
                 everything: false,
                 unsure_since: None,
                 withdraw: None,
+                base_relay: None,
                 relay: Some(RelayLeg {
                     request_id: swap.request_id,
                     typed_data: None,
@@ -6001,6 +6114,7 @@ async fn execute_mon_buy(
                 everything: false,
                 unsure_since: None,
                 withdraw: None,
+                base_relay: None,
                 relay: Some(RelayLeg {
                     request_id: swap.request_id,
                     typed_data,
@@ -6120,6 +6234,7 @@ async fn execute_sui_sell(
                 handed_nonce: None,
                 device: None,
                 withdraw: None,
+                base_relay: None,
                 relay: None,
                 then_sell: None,
                 gas_bought: 0,
@@ -6268,6 +6383,7 @@ async fn execute_sale_after_gas(
                 handed_nonce: None,
                 device: None,
                 withdraw: None,
+                base_relay: None,
                 relay: None,
                 then_sell: Some(PendingSale {
                     wallet: quote.wallet,
@@ -6665,6 +6781,7 @@ pub(super) async fn execute(
                 handed_nonce: None,
                 device: None,
                 withdraw: None,
+                base_relay: None,
                 relay: None,
                 then_sell: None,
                 gas_bought: 0,
@@ -7202,6 +7319,45 @@ pub(super) async fn signed(
         state.near.save_intent(&id, current).await?;
         return Ok(Json(result));
     }
+    // A withdrawal Relay delivers: the phone signed its USDC authorization; it's checked, then handed
+    // to Relay, whose solver pays the gas. Once only: a repeat finds the stage moved on.
+    if let Some(leg) = current.base_relay.clone() {
+        if current.status.stage != "validate" {
+            return Ok(Json(current.status));
+        }
+        let [approval] = body.signed.as_slice() else {
+            return Err(bad("signed report does not match the withdrawal plan"));
+        };
+        if !body.sent.is_empty() || approval.index != 0 {
+            return Err(bad("signed report does not match the withdrawal plan"));
+        }
+        current.status.stage = "fund".into();
+        state.near.save_intent(&id, current.clone()).await?;
+        let moved = match gasless::verify(
+            &state,
+            &headers,
+            &current.wallet,
+            &leg.typed_data,
+            &approval.transaction,
+        )
+        .await
+        {
+            Ok(signature) => state
+                .relay_link
+                .submit(&leg.request_id, &leg.api, &signature)
+                .await
+                .map_err(|e| e.to_string()),
+            Err(reason) => Err(reason),
+        };
+        if let Err(reason) = moved {
+            eprintln!("intent {id}: withdrawal deposit not started: {reason}");
+            current.status.state = "failed".into();
+            current.status.error = Some(gasless::NOT_MOVED.into());
+        }
+        let result = current.status.clone();
+        state.near.save_intent(&id, current).await?;
+        return Ok(Json(result));
+    }
     if current.topup.as_ref().is_some_and(|t| t.uid.is_none()) {
         if !body.sent.is_empty() || body.signed.len() != 1 || body.signed[0].index != 0 {
             return Err(bad("Top-up approval does not match"));
@@ -7403,13 +7559,42 @@ pub(super) async fn status(
         state.near.save_intent(&id, current).await?;
         return Ok(Json(result));
     }
+    if let Some(leg) = current.base_relay.clone() {
+        if result.stage == "fund" && result.state == "pending" {
+            match state.relay_link.state(&leg.request_id).await {
+                Ok(engine_execution::layerswap::SwapState::Completed) => {
+                    result.stage = "settle".into();
+                }
+                // Relay refunds what it couldn't deliver to the same wallet.
+                Ok(engine_execution::layerswap::SwapState::Failed(reason)) => {
+                    eprintln!("intent {id}: withdrawal deposit failed at Relay: {reason}");
+                    result.state = "failed".into();
+                    result.error = Some(
+                        "The withdrawal didn't go out. Your cash is back in your balance.".into(),
+                    );
+                }
+                _ => return Ok(Json(result)),
+            }
+            current.status = result.clone();
+            state.near.save_intent(&id, current.clone()).await?;
+            if result.state != "pending" {
+                return Ok(Json(result));
+            }
+        }
+    }
     if result.stage != "settle" || result.state != "pending" {
         return Ok(Json(result));
     }
-    let Some(hash) = result.tx_ids.first().cloned() else {
-        return Ok(Json(result));
+    // Relay already delivered (above); a deposit the phone sent is checked on chain first.
+    let landed = if current.base_relay.is_some() {
+        Ok(true)
+    } else {
+        let Some(hash) = result.tx_ids.first().cloned() else {
+            return Ok(Json(result));
+        };
+        deposit_landed(&state, &current, &hash).await?
     };
-    match deposit_landed(&state, &current, &hash).await? {
+    match landed {
         Ok(false) => return Ok(Json(result)),
         Err(message) => {
             result.state = "failed".into();
