@@ -1,6 +1,6 @@
 // Pinned Polymarket contracts; every user signature comes from the phone.
 import {createHmac,randomUUID,randomBytes} from 'node:crypto';
-import {rank,region,LOCAL_TAGS} from './prediction-feed.mjs';
+import {rank,region,topicOf,LOCAL_TAGS} from './prediction-feed.mjs';
 import {encodeAbiParameters,encodeFunctionData,getCreate2Address,keccak256,toHex,concatHex,recoverTypedDataAddress,parseAbi,hashTypedData} from 'viem';
 export const C=Object.freeze({
  cash:'0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB',ctf:'0x4D97DCd97eC945f40cF65F87097ACe5EA0476045',
@@ -100,13 +100,34 @@ export function marketView(m){
   tradeable:m.active===true&&m.closed===false&&m.acceptingOrders===true,
   outcomes:labels.map((label,i)=>({label,tokenId:ids[i],probability:String(prices[i])})),negRisk:m.negRisk===true};
 }
-export async function markets({q='',offset=0}={}){
- if(q.length>100||!Number.isInteger(offset)||offset<0||offset>2000)throw new Error('Invalid search');
- const raw=q.trim()?(await request('gamma','/public-search?q='+encodeURIComponent(q.trim())+'&limit_per_type=20&search_profiles=false')).events?.flatMap(e=>e.markets??[])??[]:
-  await request('gamma','/markets?closed=false&active=true&limit=30&order=volume24hr&ascending=false&offset='+offset);
+// A search: its markets one by one (older apps), and the same as whole events, drawn like For you's (a
+// price question's ladder, a match's results). A topic chip (`topic`, Polymarket's own tag: "soccer"
+// is football, not the NFL) or no search at all: today's busiest events, ranked for the user's
+// country like For you, shared by everyone in a region for a minute.
+const topicLists=new Map();
+export async function markets({q='',offset=0,topic='',country=null}={}){
+ if(q.length>100||!Number.isInteger(offset)||offset<0||offset>2000||!/^[a-z0-9-]{0,40}$/.test(topic))throw new Error('Invalid search');
+ const view=e=>{try{return eventView(e,topicOf(e));}catch{return null;}};
+ if(q.trim()){
+  const search=await request('gamma','/public-search?q='+encodeURIComponent(q.trim())+'&limit_per_type=20&search_profiles=false');
+  const raw=search?.events?.flatMap(e=>e.markets??[])??[];
+  for(const m of raw)if(m.conditionId)knownMarkets.set(m.conditionId,String(m.id));
+  return {markets:raw.map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable),
+   events:(search?.events??[]).map(view).filter(Boolean),nextOffset:null};
+ }
+ const key=topic+'|'+region(country)+'|'+(country??'')+'|'+offset,held=topicLists.get(key);
+ if(held&&Date.now()-held.at<60000)return held.value;
+ const [raw,found]=await Promise.all([
+  topic?[]:request('gamma','/markets?closed=false&active=true&limit=30&order=volume24hr&ascending=false&offset='+offset),
+  request('gamma','/events?closed=false&active=true&order=volume24hr&ascending=false&limit=30&offset='+offset+(topic?'&tag_slug='+topic:''))
+   .catch(e=>{if(topic)throw e;return [];})]);
  for(const m of raw)if(m.conditionId)knownMarkets.set(m.conditionId,String(m.id));
- return {markets:raw.map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable),
-  nextOffset:q?null:raw.length===30?offset+30:null};
+ const events=rank(Array.isArray(found)?found:[],country).map(({event,topic:t})=>{try{return eventView(event,t);}catch{return null;}}).filter(Boolean);
+ const value={markets:raw.map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable),events,
+  nextOffset:!topic&&raw.length===30?offset+30:null};
+ if(topicLists.size>200)topicLists.clear();
+ topicLists.set(key,{at:Date.now(),value});
+ return value;
 }
 // "For you": open events ranked for the user's country (prediction-feed.mjs). Today's busiest events
 // worldwide plus the region's own topics, each event with its tradeable markets: a match's win, draw

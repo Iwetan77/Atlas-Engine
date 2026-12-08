@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {privateKeyToAccount} from 'viem/accounts';
+import {markets as searchMarkets} from './polymarket.mjs';
 import {hashTypedData,keccak256,toHex} from 'viem';
 import {commit,walletEnvelopeExpired,walletReceipt,deviceRequests,deviceReport,relayMatches,handle,availabilityView,Approvals,authTyped,depositWallet,orderTyped,wrapOrderSignature,orderQuote,marketView,units,hmac,C,batchTyped,setupCalls,redeemCalls,withdrawCalls,settlementView,positionView} from './polymarket.mjs';
 import captured from './polymarket-fixture.mjs';
@@ -286,4 +287,32 @@ test('a prediction approval tells the phone its domain type, and signs the same 
   assert.deepEqual(told.types.EIP712Domain, [{name: 'name', type: 'string'}, {name: 'version', type: 'string'}, {name: 'chainId', type: 'uint256'}]);
   assert.equal(await account.signTypedData(told), await account.signTypedData(typed));
   assert.equal(withDomainType(told), told);
+});
+test('a search returns whole events too, drawn like For you',async()=>{
+ const saved=globalThis.fetch,seen=[];
+ const event={id:42,title:'What price will Bitcoin hit in December?',tags:[{label:'Bitcoin'}],volume24hr:5000,
+  markets:[{...captured.market,id:'1',groupItemTitle:'↑ 40,000'},{...captured.market,id:'2',groupItemTitle:'↑ 35,000'}]};
+ globalThis.fetch=async(url)=>{seen.push(String(url));return new Response(JSON.stringify({events:[event]}),{status:200});};
+ try{
+  const out=await searchMarkets({q:'bitcoin'});
+  assert.equal(out.markets.length,2);
+  assert.equal(out.events.length,1);
+  assert.equal(out.events[0].eventId,'42');
+  assert.equal(out.events[0].topic,'crypto');
+  assert.deepEqual(out.events[0].markets.map(m=>m.label),['↑ 40,000','↑ 35,000']);
+  assert.equal(seen.length,1,'one search, no second request');
+ }finally{globalThis.fetch=saved;}
+});
+test('a topic chip lists its tag\'s events, ranked for the country',async()=>{
+ const saved=globalThis.fetch,seen=[];
+ const ev=(id,title,volume)=>({id,title,tags:[{label:'Soccer'}],volume24hr:volume,markets:[{...captured.market,id:String(id)}]});
+ globalThis.fetch=async(url)=>{seen.push(String(url));return new Response(JSON.stringify([ev(1,'Barcelona vs. Man City',90000),ev(2,'Super Eagles to qualify?',20000)]),{status:200});};
+ try{
+  const out=await searchMarkets({topic:'soccer',country:'NG'});
+  assert.equal(seen.length,1);
+  assert.match(seen[0],/\/events\?.*tag_slug=soccer/);
+  assert.deepEqual(out.events.map(e=>e.title),['Super Eagles to qualify?','Barcelona vs. Man City']);
+  assert.deepEqual(out.markets,[]);
+  await assert.rejects(searchMarkets({topic:'../x'}),/Invalid search/);
+ }finally{globalThis.fetch=saved;}
 });

@@ -290,6 +290,16 @@ pub(super) struct Browse {
     q: String,
     #[serde(default)]
     offset: u32,
+    // A topic chip: Polymarket's own tag ("soccer"), ranked for `country` like For you.
+    #[serde(default)]
+    topic: String,
+    country: Option<String>,
+}
+// A two-letter country code, upper-cased; anything else ranks for anywhere.
+fn country_code(country: Option<String>) -> Option<String> {
+    country
+        .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()))
+        .map(|c| c.to_ascii_uppercase())
 }
 pub(super) async fn markets(
     State(state): State<AppState>,
@@ -301,7 +311,12 @@ pub(super) async fn markets(
             &state,
             &headers,
             "markets",
-            json!({"q":query.q,"offset":query.offset}),
+            json!({
+                "q": query.q,
+                "offset": query.offset,
+                "topic": query.topic,
+                "country": country_code(query.country),
+            }),
         )
         .await?,
     ))
@@ -317,10 +332,7 @@ pub(super) async fn feed(
     headers: HeaderMap,
     Query(query): Query<FeedQuery>,
 ) -> Result<Json<Value>, ApiError> {
-    let country = query
-        .country
-        .filter(|c| c.len() == 2 && c.bytes().all(|b| b.is_ascii_alphabetic()))
-        .map(|c| c.to_ascii_uppercase());
+    let country = country_code(query.country);
     Ok(Json(
         bridge(&state, &headers, "feed", json!({ "country": country })).await?,
     ))
