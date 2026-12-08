@@ -1515,7 +1515,11 @@ fn lands(pay: u128, rate: &Rate, fees: &Fees) -> u128 {
 // The whole naira to transfer so that `target` naira (micros, at the balance's own naira rate
 // `ngn_fx`) lands: the delivery fee, Daya's conversion and the deposit fee all go on top.
 fn pay_for(target: u128, rate: &Rate, fees: &Fees, ngn_fx: u128) -> u128 {
-    let usdc = (target * 1_000_000).div_ceil(ngn_fx.max(1));
+    pay_for_usdc((target * 1_000_000).div_ceil(ngn_fx.max(1)), rate, fees)
+}
+
+// The whole naira to transfer so that `usdc` (units) lands.
+fn pay_for_usdc(usdc: u128, rate: &Rate, fees: &Fees) -> u128 {
     let after_fee = ((usdc + fees.usdc_payout_fee) * rate.ngn_per_usdc).div_ceil(1_000_000);
     // The deposit fee is a share up to a cap: whichever needs less.
     let by_share = if fees.deposit_pct < 100_000_000 {
@@ -1561,9 +1565,13 @@ async fn onramp_amounts(
     let fee = fees.deposit(pay);
     let usdc = lands(pay, &rate, &fees);
     if pay < rate.min_ngn || usdc < markets::MIN_USDC {
+        // Daya's own floor, or what lands Atlas's smallest amount, whichever is more.
+        let least = rate
+            .min_ngn
+            .max(pay_for_usdc(markets::MIN_USDC, &rate, &fees));
         return Err(bad(&format!(
             "The smallest bank transfer is {}",
-            markets::say_micros(rate.min_ngn.div_ceil(1_000_000) * 1_000_000, "NGN")
+            markets::say_micros(least.div_ceil(1_000_000) * 1_000_000, "NGN")
         )));
     }
     if usdc > markets::MAX_USDC {
@@ -2514,6 +2522,11 @@ mod tests {
         assert!(lands(big, &rate, &fees) * fx / 1_000_000 >= 500_000_000_000);
         assert_eq!(fees.deposit(big), 100_000_000);
         assert!(lands(big - 1_000_000, &rate, &fees) * fx / 1_000_000 < 500_000_000_000);
+        // The smallest transfer lands Atlas's smallest amount: ($0.10 + $0.20) at ₦1,560/$, plus 1%.
+        let least = pay_for_usdc(markets::MIN_USDC, &rate, &fees);
+        assert_eq!(least, 473_000_000);
+        assert!(lands(least, &rate, &fees) >= markets::MIN_USDC);
+        assert!(lands(least - 1_000_000, &rate, &fees) < markets::MIN_USDC);
     }
 
     #[test]
