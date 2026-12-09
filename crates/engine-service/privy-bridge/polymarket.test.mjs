@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {privateKeyToAccount} from 'viem/accounts';
+import {eventOf} from './polymarket.mjs';
 import {markets as searchMarkets} from './polymarket.mjs';
 import {hashTypedData,keccak256,toHex} from 'viem';
 import {commit,walletEnvelopeExpired,walletReceipt,deviceRequests,deviceReport,relayMatches,handle,availabilityView,Approvals,authTyped,depositWallet,orderTyped,wrapOrderSignature,orderQuote,marketView,units,hmac,C,batchTyped,setupCalls,redeemCalls,withdrawCalls,settlementView,positionView} from './polymarket.mjs';
@@ -314,5 +315,21 @@ test('a topic chip lists its tag\'s events, ranked for the country',async()=>{
   assert.deepEqual(out.events.map(e=>e.title),['Super Eagles to qualify?','Barcelona vs. Man City']);
   assert.deepEqual(out.markets,[]);
   await assert.rejects(searchMarkets({topic:'../x'}),/Invalid search/);
+ }finally{globalThis.fetch=saved;}
+});
+test('a market page gets its event\'s other options, likeliest first',async()=>{
+ const saved=globalThis.fetch;
+ const team=(id,label,p)=>({...captured.market,id:String(id),groupItemTitle:label,outcomePrices:JSON.stringify([String(p),String(1-p)])});
+ globalThis.fetch=async(url)=>{
+  const u=String(url);
+  const body=u.includes('/markets?id=')?[{id:'2',events:[{id:'77'}]}]
+   :u.includes('/events/77')?{id:77,title:'EPL: 2027 Champion',markets:[team(1,'Liverpool',0.11),team(2,'Arsenal',0.7),{...team(3,'Arsenal -1.5',0.5),question:'Spread: Arsenal (-1.5)'}]}:null;
+  return new Response(JSON.stringify(body),{status:body?200:404});
+ };
+ try{
+  const event=await eventOf('2');
+  assert.equal(event.title,'EPL: 2027 Champion');
+  assert.deepEqual(event.markets.map(m=>m.label),['Arsenal','Liverpool'],'likeliest first, side bets left out');
+  assert.equal(await eventOf('../x'),null);
  }finally{globalThis.fetch=saved;}
 });
