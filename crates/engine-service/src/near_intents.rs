@@ -4479,6 +4479,22 @@ fn listed_row(
 }
 
 // A coin by its Atlas id (without "near:"): 1Click's, priced now.
+// The chain and symbol of a 1Click asset ("near:nep141:..." or "near:sui:<coin>"), for the
+// owner's dashboard.
+pub(super) async fn asset_chain(state: &AppState, asset_id: &str) -> Option<(String, String)> {
+    if let Some(coin) = asset_id.strip_prefix("near:sui:") {
+        return Some((
+            "sui".into(),
+            coin.rsplit("::").next().unwrap_or(coin).to_owned(),
+        ));
+    }
+    let token = token_by_id(state, asset_id.strip_prefix("near:")?)
+        .await
+        .ok()??;
+    let symbol = display_symbol(&token);
+    Some((token.blockchain, symbol))
+}
+
 async fn token_by_id(state: &AppState, id: &str) -> Result<Option<Token>, ApiError> {
     Ok(state
         .near

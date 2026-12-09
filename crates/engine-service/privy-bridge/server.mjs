@@ -65,6 +65,24 @@ async function ensureReceivingWallet(userId, chainType) {
   });
 }
 
+let signupsHeld=null;
+async function signupCounts(){
+  if(signupsHeld&&Date.now()-signupsHeld.at<300000)return signupsHeld.value;
+  const days=new Map(),methods={};let total=0;
+  for await(const user of privy.users().list()){
+    if(user.is_guest)continue;
+    total++;
+    const day=new Date(user.created_at*1000).toISOString().slice(0,10);
+    days.set(day,(days.get(day)??0)+1);
+    const login=user.linked_accounts.find((a)=>a.type==='google_oauth')?'google':user.linked_accounts.some((a)=>a.type==='email')?'email':'other';
+    methods[login]=(methods[login]??0)+1;
+    if(total>=50000)break;
+  }
+  const value={total,signups:[...days].sort(([a],[b])=>a.localeCompare(b)),methods};
+  signupsHeld={at:Date.now(),value};
+  return value;
+}
+
 const server = createServer(async (request, response) => {
   // Internal notification transport. These routes never sign or move user money.
   if(request.method==='POST' && ['/internal/notifications/keys','/internal/notifications/send'].includes(request.url)){
@@ -115,6 +133,16 @@ const server = createServer(async (request, response) => {
     }catch(error){
       send(response,error instanceof TooCostly?409:400,{error:`link claim refused: ${error.message}`});
     }
+    return;
+  }
+  // The owner's dashboard: how many people signed up each day and how they sign in. Counts only,
+  // never an email or a name. Loopback only: the engine checks the owner first. Held 5 minutes.
+  if(request.method==='POST' && request.url==='/internal/owner/users'){
+    if(!['127.0.0.1','::1','::ffff:127.0.0.1'].includes(request.socket.remoteAddress)){
+      send(response,403,{error:'Internal route'});return;
+    }
+    try{send(response,200,await signupCounts());}
+    catch{send(response,503,{error:'Sign-ups could not load'});}
     return;
   }
   // Public deployment readiness, never account data, credentials or a signing route.
