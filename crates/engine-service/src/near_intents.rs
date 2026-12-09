@@ -4056,6 +4056,62 @@ fn gecko_pools(body: &Value) -> Vec<SuiPool> {
         .collect()
 }
 
+// Sui's best-known coins, matched by name or symbol without asking a search site, so "wal" or
+// "deep" always finds the real coin (and above any copy that borrows its name). Prices come from
+// the same lookup a pasted address uses.
+const KNOWN_SUI: [(&str, &str, &str); 8] = [
+    (
+        "WAL",
+        "Walrus",
+        "0x356a26eb9e012a68958082340d4c4116e7f55615cf27affcff209cf0ae544f59::wal::WAL",
+    ),
+    (
+        "DEEP",
+        "DeepBook",
+        "0xdeeb7a4662eec9f2f3def03fb937a663dddaa2e215b8078a284d026b7946c270::deep::DEEP",
+    ),
+    (
+        "NS",
+        "SuiNS",
+        "0x5145494a5f5100e645e4b0aa950fa6b68f614e8c59e17bc5ded3495123a79178::ns::NS",
+    ),
+    (
+        "CETUS",
+        "Cetus",
+        "0x06864a6f921804860930db6ddbe2e16acdf8504495ea7481637a1c8b9a8fe54b::cetus::CETUS",
+    ),
+    (
+        "NAVX",
+        "NAVI Protocol",
+        "0xa99b8952d4f7d947ea77fe0ecdcc9e5fc0bcab2841d6e2a5aa00c3044e5544b5::navx::NAVX",
+    ),
+    (
+        "SCA",
+        "Scallop",
+        "0x7016aae72cfc67f2fadf55769c0a7dd54291a583b63051a5ed71081cce836ac6::sca::SCA",
+    ),
+    (
+        "IKA",
+        "Ika",
+        "0x7262fb2f7a3a14c888c438a3cd9b912469a58cf60f367352c46584262e8299aa::ika::IKA",
+    ),
+    ("SUI", "Sui", "0x2::sui::SUI"),
+];
+fn known_sui_matches(query: &str) -> Vec<(&'static str, &'static str, &'static str)> {
+    let q = query.trim().to_ascii_lowercase();
+    KNOWN_SUI
+        .iter()
+        .copied()
+        .filter(|(symbol, name, coin)| {
+            // SUI itself is already in Atlas's own list.
+            *symbol != "SUI"
+                && (symbol.to_ascii_lowercase().starts_with(&q)
+                    || (q.len() >= 3 && name.to_ascii_lowercase().contains(&q))
+                    || coin.eq_ignore_ascii_case(&q))
+        })
+        .collect()
+}
+
 async fn search_sui_unlisted(
     state: &NearState,
     query: &str,
@@ -4066,18 +4122,51 @@ async fn search_sui_unlisted(
         return Ok(SearchAssets::empty());
     }
     let listed = state.listed_for_search();
-    // DexScreener first; GeckoTerminal when DexScreener is busy or refuses the server, so a Sui
-    // coin like WAL is still found.
-    let pools = match dex_search(&state.icon_http, query).await {
-        Ok(body) => dex_sui_pools(&body)?,
-        Err(error) => {
-            eprintln!("Sui search: DexScreener unavailable, trying GeckoTerminal: {error:?}");
-            gecko_sui_pools(&state.icon_http, query).await?
+    let known = known_sui_matches(query);
+    // DexScreener first; GeckoTerminal when DexScreener is busy or refuses the server. Both are
+    // held to a budget so the search answers in time.
+    let pools = async {
+        match tokio::time::timeout(
+            Duration::from_millis(3000),
+            dex_search(&state.icon_http, query),
+        )
+        .await
+        {
+            Ok(Ok(body)) => dex_sui_pools(&body),
+            failed => {
+                eprintln!(
+                    "Sui search: DexScreener unavailable for {query:?}, trying GeckoTerminal: {:?}",
+                    failed.map(|r| r.map(|_| ()))
+                );
+                match tokio::time::timeout(
+                    Duration::from_millis(2500),
+                    gecko_sui_pools(&state.icon_http, query),
+                )
+                .await
+                {
+                    Ok(found) => found,
+                    Err(_) => Err(venue("Token search is slow")),
+                }
+            }
         }
     };
+    let known_prices = async {
+        let mut prices = tokio::task::JoinSet::new();
+        for (i, (_, _, coin)) in known.iter().enumerate() {
+            let (http, coin) = (state.icon_http.clone(), (*coin).to_owned());
+            prices.spawn(async move { (i, sui_coin_price(http, coin).await) });
+        }
+        let mut found = vec![None; known.len()];
+        while let Some(Ok((i, price))) = prices.join_next().await {
+            found[i] = price;
+        }
+        found
+    };
+    let (pools, known_prices) = tokio::join!(pools, known_prices);
+    let complete = pools.is_ok();
     // Each coin's deepest pool: (liquidity, price, symbol, name and picture).
     let mut candidates = HashMap::<String, (f64, f64, String, String, Option<String>)>::new();
-    for pool in pools {
+    for pool in pools.unwrap_or_default() {
         let SuiPool {
             coin,
             symbol,
@@ -4109,49 +4198,47 @@ async fn search_sui_unlisted(
             *entry = (liquidity, price, symbol, name, icon);
         }
     }
+    // The known coins go first, with a search site's price and picture when it had them.
+    for ((symbol, name, coin), price) in known.iter().zip(known_prices) {
+        let found = candidates.remove(*coin);
+        let price = found.as_ref().map(|f| f.1).filter(|p| *p > 0.0).or(price);
+        let Some(price) = price else { continue };
+        let icon = found.and_then(|f| f.4);
+        candidates.insert(
+            (*coin).to_owned(),
+            (
+                f64::MAX,
+                price,
+                (*symbol).to_owned(),
+                (*name).to_owned(),
+                icon,
+            ),
+        );
+    }
     let mut candidates: Vec<_> = candidates.into_iter().collect();
     candidates.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
-    let mut lookups = tokio::task::JoinSet::new();
-    for (rank, (coin, (_, price, symbol, name, icon))) in candidates.into_iter().take(5).enumerate()
-    {
-        let (state, currency) = (state.clone(), currency.to_owned());
-        let verified = listed.has("sui", &coin);
-        lookups.spawn(async move {
-            let fallback = SuiCoinMeta { symbol, name, icon };
-            (
-                rank,
-                sui_search_row(
-                    &state,
-                    &coin,
-                    price,
-                    &currency,
-                    rate,
-                    verified,
-                    Some(fallback),
-                )
-                .await,
-            )
-        });
-    }
-    let mut rows = Vec::new();
-    let mut complete = true;
-    // Each lookup answers within its own limit (falling back to DexScreener's details), so this
-    // only trips if something hangs.
-    let finished = tokio::time::timeout(Duration::from_secs(4), async {
-        while let Some(found) = lookups.join_next().await {
-            match found {
-                Ok((rank, Ok(row))) => rows.push((rank, row)),
-                _ => complete = false,
-            }
-        }
-    })
-    .await;
-    complete &= finished.is_ok();
-    rows.sort_by_key(|(rank, _)| *rank);
-    Ok(SearchAssets {
-        assets: rows.into_iter().map(|(_, row)| row).collect(),
-        complete,
-    })
+    let assets = candidates
+        .into_iter()
+        .take(5)
+        .map(|(coin, (_, price, symbol, name, icon))| {
+            // Sui's own record of the coin when it's been read before; else the search site's.
+            // Never waited for here: a missing one is read in the background for next time.
+            let meta = SUI_COIN_META
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&coin).cloned())
+                .unwrap_or_else(|| {
+                    let (state, coin) = (state.clone(), coin.clone());
+                    tokio::spawn(async move {
+                        let _ = sui_coin_meta(&state, &coin).await;
+                    });
+                    SuiCoinMeta { symbol, name, icon }
+                });
+            let verified = listed.has("sui", &coin);
+            sui_row(&coin, meta, price, currency, rate, verified)
+        })
+        .collect();
+    Ok(SearchAssets { assets, complete })
 }
 
 // A Sui coin's symbol, name and picture as its chain records them. They never change, so each is
@@ -4231,13 +4318,21 @@ async fn sui_search_row(
             .filter(|f| !f.symbol.is_empty() && !f.name.is_empty())
             .ok_or(error)?,
     };
+    Ok(sui_row(coin, meta, price, currency, rate, verified))
+}
+fn sui_row(
+    coin: &str,
+    meta: SuiCoinMeta,
+    price: f64,
+    currency: &str,
+    rate: u128,
+    verified: bool,
+) -> Value {
     let display = price * (rate as f64 / 1_000_000.0);
-    Ok(
-        json!({"assetId":format!("near:sui:{coin}"),"symbol":meta.symbol,
+    json!({"assetId":format!("near:sui:{coin}"),"symbol":meta.symbol,
         "name":format!("{} on sui", meta.name),"kind":"crypto","chain":"sui",
         "price":{"amount":format!("{display:.12}").trim_end_matches('0').trim_end_matches('.'),"currency":currency},
-        "change24hPct":null,"iconUrl":meta.icon,"verified":verified,"tradeable":true}),
-    )
+        "change24hPct":null,"iconUrl":meta.icon,"verified":verified,"tradeable":true})
 }
 
 // A 1Click or Sui coin's symbol and live dollar price, for finding its chart on an exchange.
@@ -8686,6 +8781,58 @@ mod tests {
         .await;
         assert!(empty.assets.is_empty());
         assert!(empty.complete);
+    }
+
+    #[test]
+    fn known_sui_coins_match_by_name_or_symbol() {
+        let symbols = |q: &str| {
+            super::known_sui_matches(q)
+                .iter()
+                .map(|k| k.0)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(symbols("wal"), ["WAL"]);
+        assert_eq!(symbols("WAL"), ["WAL"]);
+        assert_eq!(symbols("walrus"), ["WAL"]);
+        assert_eq!(symbols("deep"), ["DEEP"]);
+        assert_eq!(symbols("deepbook"), ["DEEP"]);
+        assert_eq!(
+            symbols(
+                "0xdeeb7a4662eec9f2f3def03fb937a663dddaa2e215b8078a284d026b7946c270::deep::DEEP"
+            ),
+            ["DEEP"]
+        );
+        assert_eq!(
+            symbols("sui"),
+            ["NS"],
+            "SUI itself is in Atlas's own list; SuiNS matches by name"
+        );
+        assert!(symbols("xyz").is_empty());
+        for (_, _, coin) in super::KNOWN_SUI {
+            assert!(super::sui_coin_type(coin), "{coin}");
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "reads live DexScreener and GeckoTerminal; no signatures or transactions"]
+    async fn live_wal_and_deep_found() {
+        let state = super::NearState::new().await.unwrap();
+        for (query, symbol) in [("wal", "WAL"), ("deep", "DEEP"), ("navx", "NAVX")] {
+            let at = std::time::Instant::now();
+            let found = super::search_sui_unlisted(&state, query, "USD", 1_000_000)
+                .await
+                .unwrap();
+            println!(
+                "{query}: {:?} in {}ms",
+                found
+                    .assets
+                    .iter()
+                    .map(|r| r["symbol"].to_string())
+                    .collect::<Vec<_>>(),
+                at.elapsed().as_millis()
+            );
+            assert_eq!(found.assets[0]["symbol"], symbol);
+        }
     }
 
     #[test]
