@@ -3965,6 +3965,97 @@ pub(super) async fn dex_search(
     Ok(body)
 }
 
+// One Sui pool from a token search: its coin, the coin's details, the pool's depth and price.
+struct SuiPool {
+    coin: String,
+    symbol: String,
+    name: String,
+    icon: Option<String>,
+    liquidity: f64,
+    price: f64,
+}
+fn dex_sui_pools(body: &Value) -> Result<Vec<SuiPool>, ApiError> {
+    let pairs = body["pairs"]
+        .as_array()
+        .ok_or_else(|| venue("Token search returned an invalid answer"))?;
+    Ok(pairs
+        .iter()
+        .filter(|pair| pair["chainId"].as_str() == Some("sui"))
+        .filter_map(|pair| {
+            Some(SuiPool {
+                coin: pair["baseToken"]["address"].as_str()?.to_owned(),
+                symbol: pair["baseToken"]["symbol"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_owned(),
+                name: pair["baseToken"]["name"].as_str().unwrap_or("").to_owned(),
+                icon: pair["info"]["imageUrl"]
+                    .as_str()
+                    .filter(|url| url.starts_with("https://"))
+                    .map(str::to_owned),
+                liquidity: pair["liquidity"]["usd"].as_f64().unwrap_or_default(),
+                price: pair["priceUsd"]
+                    .as_str()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or_default(),
+            })
+        })
+        .collect())
+}
+async fn gecko_sui_pools(http: &reqwest::Client, query: &str) -> Result<Vec<SuiPool>, ApiError> {
+    let body: Value = http
+        .get("https://api.geckoterminal.com/api/v2/search/pools")
+        .query(&[
+            ("query", query),
+            ("network", "sui-network"),
+            ("include", "base_token"),
+        ])
+        .header("Accept", "application/json")
+        .timeout(Duration::from_secs(4))
+        .send()
+        .await
+        .map_err(venue)?
+        .error_for_status()
+        .map_err(venue)?
+        .json()
+        .await
+        .map_err(venue)?;
+    Ok(gecko_pools(&body))
+}
+fn gecko_pools(body: &Value) -> Vec<SuiPool> {
+    let tokens: HashMap<&str, &Value> = body["included"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| Some((t["id"].as_str()?, &t["attributes"])))
+        .collect();
+    let number = |v: &Value| {
+        v.as_str()
+            .and_then(|v| v.parse::<f64>().ok())
+            .or_else(|| v.as_f64())
+    };
+    body["data"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|pool| {
+            let token = tokens.get(pool["relationships"]["base_token"]["data"]["id"].as_str()?)?;
+            let a = &pool["attributes"];
+            Some(SuiPool {
+                coin: token["address"].as_str()?.to_owned(),
+                symbol: token["symbol"].as_str().unwrap_or("").to_owned(),
+                name: token["name"].as_str().unwrap_or("").to_owned(),
+                icon: token["image_url"]
+                    .as_str()
+                    .filter(|url| url.starts_with("https://"))
+                    .map(str::to_owned),
+                liquidity: number(&a["reserve_in_usd"]).unwrap_or_default(),
+                price: number(&a["base_token_price_usd"]).unwrap_or_default(),
+            })
+        })
+        .collect()
+}
+
 async fn search_sui_unlisted(
     state: &NearState,
     query: &str,
@@ -3974,23 +4065,28 @@ async fn search_sui_unlisted(
     if query.len() < 2 || query.len() > 160 {
         return Ok(SearchAssets::empty());
     }
-    let body = dex_search(&state.icon_http, query).await?;
-    let pairs = body["pairs"]
-        .as_array()
-        .ok_or_else(|| venue("Token search returned an invalid answer"))?;
     let listed = state.listed_for_search();
-    // Each coin's deepest pool: (liquidity, price, DexScreener's symbol, name and picture).
-    let mut candidates = HashMap::<String, (f64, f64, String, String, Option<String>)>::new();
-    for pair in pairs {
-        if pair["chainId"].as_str() != Some("sui") {
-            continue;
+    // DexScreener first; GeckoTerminal when DexScreener is busy or refuses the server, so a Sui
+    // coin like WAL is still found.
+    let pools = match dex_search(&state.icon_http, query).await {
+        Ok(body) => dex_sui_pools(&body)?,
+        Err(error) => {
+            eprintln!("Sui search: DexScreener unavailable, trying GeckoTerminal: {error:?}");
+            gecko_sui_pools(&state.icon_http, query).await?
         }
-        let Some(coin) = pair["baseToken"]["address"].as_str() else {
-            continue;
-        };
-        let symbol = pair["baseToken"]["symbol"].as_str().unwrap_or("");
-        let name = pair["baseToken"]["name"].as_str().unwrap_or("");
-        if !sui_coin_type(coin)
+    };
+    // Each coin's deepest pool: (liquidity, price, symbol, name and picture).
+    let mut candidates = HashMap::<String, (f64, f64, String, String, Option<String>)>::new();
+    for pool in pools {
+        let SuiPool {
+            coin,
+            symbol,
+            name,
+            icon,
+            liquidity,
+            price,
+        } = pool;
+        if !sui_coin_type(&coin)
             || !(coin.eq_ignore_ascii_case(query)
                 || symbol.eq_ignore_ascii_case(query)
                 || symbol
@@ -4002,27 +4098,15 @@ async fn search_sui_unlisted(
         {
             continue;
         }
-        let liquidity = pair["liquidity"]["usd"].as_f64().unwrap_or_default();
-        let price = pair["priceUsd"]
-            .as_str()
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or_default();
         if liquidity < 5_000.0 || !liquidity.is_finite() || price <= 0.0 || !price.is_finite() {
             continue;
         }
-        let entry = candidates.entry(coin.to_owned()).or_insert((
-            0.0,
-            0.0,
-            String::new(),
-            String::new(),
-            None,
-        ));
+        let entry =
+            candidates
+                .entry(coin)
+                .or_insert((0.0, 0.0, String::new(), String::new(), None));
         if liquidity > entry.0 {
-            let icon = pair["info"]["imageUrl"]
-                .as_str()
-                .filter(|url| url.starts_with("https://"))
-                .map(str::to_owned);
-            *entry = (liquidity, price, symbol.to_owned(), name.to_owned(), icon);
+            *entry = (liquidity, price, symbol, name, icon);
         }
     }
     let mut candidates: Vec<_> = candidates.into_iter().collect();
@@ -8602,6 +8686,36 @@ mod tests {
         .await;
         assert!(empty.assets.is_empty());
         assert!(empty.complete);
+    }
+
+    #[test]
+    fn geckoterminal_pools_read_as_sui_coins() {
+        let body = serde_json::json!({
+            "data":[{"attributes":{"reserve_in_usd":"98763.9","base_token_price_usd":"0.0195"},
+                "relationships":{"base_token":{"data":{"id":"sui-network_0x356a::wal::WAL"}}}}],
+            "included":[{"id":"sui-network_0x356a::wal::WAL","attributes":{"address":"0x356a::wal::WAL",
+                "symbol":"WAL","name":"WAL Token","image_url":"https://coin-images.coingecko.com/w.png"}}]
+        });
+        let pools = super::gecko_pools(&body);
+        assert_eq!(pools.len(), 1);
+        assert_eq!(pools[0].coin, "0x356a::wal::WAL");
+        assert_eq!(pools[0].symbol, "WAL");
+        assert!((pools[0].liquidity - 98763.9).abs() < 0.01);
+        assert!((pools[0].price - 0.0195).abs() < 1e-9);
+        assert_eq!(
+            pools[0].icon.as_deref(),
+            Some("https://coin-images.coingecko.com/w.png")
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "reads live GeckoTerminal; no signatures or transactions"]
+    async fn live_gecko_wal() {
+        let http = reqwest::Client::new();
+        let pools = super::gecko_sui_pools(&http, "wal").await.unwrap();
+        assert!(pools
+            .iter()
+            .any(|p| p.symbol == "WAL" && p.liquidity > 5_000.0));
     }
 
     #[tokio::test]
