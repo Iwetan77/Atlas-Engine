@@ -3979,7 +3979,8 @@ async fn search_sui_unlisted(
         .as_array()
         .ok_or_else(|| venue("Token search returned an invalid answer"))?;
     let listed = state.listed_for_search();
-    let mut candidates = HashMap::<String, (f64, f64)>::new();
+    // Each coin's deepest pool: (liquidity, price, DexScreener's symbol, name and picture).
+    let mut candidates = HashMap::<String, (f64, f64, String, String, Option<String>)>::new();
     for pair in pairs {
         if pair["chainId"].as_str() != Some("sui") {
             continue;
@@ -4009,27 +4010,50 @@ async fn search_sui_unlisted(
         if liquidity < 5_000.0 || !liquidity.is_finite() || price <= 0.0 || !price.is_finite() {
             continue;
         }
-        let entry = candidates.entry(coin.to_owned()).or_insert((0.0, 0.0));
+        let entry = candidates.entry(coin.to_owned()).or_insert((
+            0.0,
+            0.0,
+            String::new(),
+            String::new(),
+            None,
+        ));
         if liquidity > entry.0 {
-            *entry = (liquidity, price);
+            let icon = pair["info"]["imageUrl"]
+                .as_str()
+                .filter(|url| url.starts_with("https://"))
+                .map(str::to_owned);
+            *entry = (liquidity, price, symbol.to_owned(), name.to_owned(), icon);
         }
     }
     let mut candidates: Vec<_> = candidates.into_iter().collect();
     candidates.sort_by(|a, b| b.1 .0.total_cmp(&a.1 .0));
     let mut lookups = tokio::task::JoinSet::new();
-    for (rank, (coin, (_, price))) in candidates.into_iter().take(5).enumerate() {
+    for (rank, (coin, (_, price, symbol, name, icon))) in candidates.into_iter().take(5).enumerate()
+    {
         let (state, currency) = (state.clone(), currency.to_owned());
         let verified = listed.has("sui", &coin);
         lookups.spawn(async move {
+            let fallback = SuiCoinMeta { symbol, name, icon };
             (
                 rank,
-                sui_search_row(&state, &coin, price, &currency, rate, verified).await,
+                sui_search_row(
+                    &state,
+                    &coin,
+                    price,
+                    &currency,
+                    rate,
+                    verified,
+                    Some(fallback),
+                )
+                .await,
             )
         });
     }
     let mut rows = Vec::new();
     let mut complete = true;
-    let finished = tokio::time::timeout(Duration::from_secs(2), async {
+    // Each lookup answers within its own limit (falling back to DexScreener's details), so this
+    // only trips if something hangs.
+    let finished = tokio::time::timeout(Duration::from_secs(4), async {
         while let Some(found) = lookups.join_next().await {
             match found {
                 Ok((rank, Ok(row))) => rows.push((rank, row)),
@@ -4046,23 +4070,38 @@ async fn search_sui_unlisted(
     })
 }
 
-async fn sui_search_row(
-    state: &NearState,
-    coin: &str,
-    price: f64,
-    currency: &str,
-    rate: u128,
-    verified: bool,
-) -> Result<Value, ApiError> {
-    let body: Value = state.icon_http
+// A Sui coin's symbol, name and picture as its chain records them. They never change, so each is
+// looked up once per run.
+#[derive(Clone)]
+struct SuiCoinMeta {
+    symbol: String,
+    name: String,
+    icon: Option<String>,
+}
+static SUI_COIN_META: std::sync::LazyLock<Mutex<HashMap<String, SuiCoinMeta>>> =
+    std::sync::LazyLock::new(Default::default);
+const SUI_META_WAIT: Duration = Duration::from_millis(2500);
+
+async fn sui_coin_meta(state: &NearState, coin: &str) -> Result<SuiCoinMeta, ApiError> {
+    if let Some(held) = SUI_COIN_META.lock().ok().and_then(|m| m.get(coin).cloned()) {
+        return Ok(held);
+    }
+    let body: Value = state
+        .icon_http
         .post("https://graphql.mainnet.sui.io/graphql")
         .json(&json!({
             "query":"query($coinType:String!){coinMetadata(coinType:$coinType){symbol name decimals iconUrl}}",
             "variables":{"coinType":coin}
         }))
-        .send().await.map_err(venue)?
-        .error_for_status().map_err(venue)?
-        .json().await.map_err(venue)?;
+        .timeout(SUI_META_WAIT)
+        .send()
+        .await
+        .map_err(venue)?
+        .error_for_status()
+        .map_err(venue)?
+        .json()
+        .await
+        .map_err(venue)?;
     let meta = &body["data"]["coinMetadata"];
     let (Some(symbol), Some(name), Some(decimals)) = (
         meta["symbol"].as_str(),
@@ -4074,14 +4113,47 @@ async fn sui_search_row(
     if symbol.is_empty() || name.is_empty() || decimals > 18 {
         return Err(venue("Token details couldn't load"));
     }
+    let found = SuiCoinMeta {
+        symbol: symbol.into(),
+        name: name.into(),
+        icon: meta["iconUrl"]
+            .as_str()
+            .filter(|url| url.starts_with("https://"))
+            .map(str::to_owned),
+    };
+    if let Ok(mut held) = SUI_COIN_META.lock() {
+        if held.len() > 5000 {
+            held.clear();
+        }
+        held.insert(coin.to_owned(), found.clone());
+    }
+    Ok(found)
+}
+
+// `fallback`: DexScreener's own details, used when Sui is slow to say, so a search never drops a
+// coin it found (or calls itself incomplete) over a name lookup.
+async fn sui_search_row(
+    state: &NearState,
+    coin: &str,
+    price: f64,
+    currency: &str,
+    rate: u128,
+    verified: bool,
+    fallback: Option<SuiCoinMeta>,
+) -> Result<Value, ApiError> {
+    let meta = match sui_coin_meta(state, coin).await {
+        Ok(meta) => meta,
+        Err(error) => fallback
+            .filter(|f| !f.symbol.is_empty() && !f.name.is_empty())
+            .ok_or(error)?,
+    };
     let display = price * (rate as f64 / 1_000_000.0);
-    let icon = meta["iconUrl"]
-        .as_str()
-        .filter(|url| url.starts_with("https://"));
-    Ok(json!({"assetId":format!("near:sui:{coin}"),"symbol":symbol,
-        "name":format!("{name} on sui"),"kind":"crypto","chain":"sui",
+    Ok(
+        json!({"assetId":format!("near:sui:{coin}"),"symbol":meta.symbol,
+        "name":format!("{} on sui", meta.name),"kind":"crypto","chain":"sui",
         "price":{"amount":format!("{display:.12}").trim_end_matches('0').trim_end_matches('.'),"currency":currency},
-        "change24hPct":null,"iconUrl":icon,"verified":verified,"tradeable":true}))
+        "change24hPct":null,"iconUrl":meta.icon,"verified":verified,"tradeable":true}),
+    )
 }
 
 // A 1Click or Sui coin's symbol and live dollar price, for finding its chart on an exchange.
@@ -9157,6 +9229,7 @@ pub(super) async fn asset_detail(
             currency,
             rate,
             listed.has("sui", coin),
+            None,
         )
         .await;
     }
