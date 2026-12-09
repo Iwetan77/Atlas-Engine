@@ -167,6 +167,26 @@ async function buildFeed(where,country){
  feeds.set(where,{at:Date.now(),value});
  return value;
 }
+// The event a market belongs to, with every option in it (a league's 20 teams, a price's ladder),
+// likeliest first, so the market page can offer all of them. Null for a lone yes-or-no question.
+// Shared for a minute.
+const eventsHeld=new Map();
+export async function eventOf(marketId){
+ if(!/^\d{1,15}$/.test(marketId??''))return null;
+ const [listed]=await request('gamma','/markets?id='+marketId);
+ const id=listed?.events?.[0]?.id;
+ if(!/^\d{1,15}$/.test(String(id??'')))return null;
+ const held=eventsHeld.get(String(id));
+ if(held&&Date.now()-held.at<60000)return held.value;
+ const raw=await request('gamma','/events/'+id);
+ const all=(raw?.markets??[]).filter(m=>!sideBet(m)).map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable);
+ for(const m of all)knownMarkets.set(m.conditionId,m.marketId);
+ const yes=m=>Number(m.outcomes[0]?.probability??0);
+ const value=all.length>1?{eventId:String(raw.id),title:raw.title,markets:all.sort((a,b)=>yes(b)-yes(a))}:null;
+ if(eventsHeld.size>500)eventsHeld.clear();
+ eventsHeld.set(String(id),{at:Date.now(),value});
+ return value;
+}
 export async function market(id){
  if(!/^\d{1,15}$/.test(id??''))throw new Error('Market not found');const raw=await request('gamma','/markets/'+id),view=marketView(raw);
  if(!view)throw new Error('Market details unavailable');knownMarkets.set(view.conditionId,view.marketId);return {raw,view};
@@ -655,7 +675,11 @@ export async function handle(route,input,{owner,userId,solanaWallet}){
  case 'chart':return priceHistory(input);
   case 'markets':return markets(input);
  case 'feed':return feed(input);
- case 'market':return (await market(input.marketId)).view;
+ case 'market':{
+  // The market at once; its event's other options when Polymarket answers (never fatal).
+  const [found,event]=await Promise.all([market(input.marketId),eventOf(input.marketId).catch(()=>null)]);
+  return event?{...found.view,event}:found.view;
+ }
  case 'availability':return availability();
  case 'account':return account(owner);
  case 'preview':return preview(owner,input);
