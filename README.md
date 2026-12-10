@@ -1,15 +1,16 @@
 # Atlas Engine
 
-**One balance, every chain, one tap.** Atlas gives people in Nigeria (and anywhere they're paid in a
+**One balance. The whole world.** Atlas gives people in Nigeria (and anywhere they're paid in a
 currency that loses value) one balance in their own money that can buy memes, tokenized stocks and crypto,
-open perps, trade predictions, earn yield and pay friends, across Solana, Base, Sui, Monad, NEAR and Arc. This repo is the
+open perps, trade predictions, earn yield, pay friends and pay people abroad in their own money, across
+Solana, Base, Sui, NEAR, Monad, Celo, Stellar and Arc. This repo is the
 engine behind the [Atlas app](https://github.com/Iwetan77/Atlas): it prices everything, plans every action
 as bounded transactions and device signatures for the user's **own** wallets, and settles them.
 
 - **API and website:** https://justatlas.xyz (`GET /health` shows the deployed commit and RPC hosts)
 - **App:** [Iwetan77/Atlas](https://github.com/Iwetan77/Atlas) (Expo: iOS, Android, web)
 
-Money is shown in the user's selected currency (₦ first). The one balance holds two kinds of cash:
+Money is shown in the user's selected currency: 36 of them, naira first. The one balance holds two kinds of cash:
 **Spendable** (USDC in the user's Base wallet) pays sends, cash-outs and savings; **Trading** (USDC in their
 Solana wallet) pays trades, perps margin and predictions.
 Network details are shown when needed to choose a deposit or withdrawal route.
@@ -27,8 +28,11 @@ Network details are shown when needed to choose a deposit or withdrawal route.
      receive a one-off deposit address from NEAR Intents 1Click, delivering USDC to Spendable. The quote
      fixes the USDC output and
      shows the total to send. The most used options are flagged `featured`.
+   - USDC sent on Stellar, Celo or Arc gets a deposit address too (1Click for Stellar, Relay for Celo
+     and Arc) and lands in Spendable.
    - Bank top-ups create a one-time Nigerian bank account through Daya and deliver USDC to the
-     user's Base wallet. The quote shows the requested balance amount, fees and transfer total.
+     user's Base wallet. The quote shows the requested balance amount, fees and transfer total; the
+     bank transfer quote names the real smallest amount.
 3. **One balance.** `GET /v1/balance` adds up cash on every chain, savings, perps margin and every coin held,
    valued live in the user's currency.
 4. **Every action is a quote, then one confirm.**
@@ -50,6 +54,9 @@ Network details are shown when needed to choose a deposit or withdrawal route.
    - `POST /v1/moves/quote` → `/v1/moves/quotes/{id}/execute` moves cash between the user's own two
      wallets through Relay: Spendable → Trading is one gasless USDC authorization; Trading → Spendable is
      one Solana transaction the engine lands. Done once Relay has delivered.
+   - The same route moves outside cash into Spendable (`from_celo`, `from_arc`): USDC, USDT or a local
+     coin someone sent to the user's Celo address (swapped through Mento, each coin paying its own Celo
+     gas), or USDC on Arc (Circle's CCTP with forwarding to Base).
 6. **Gas is never Atlas's.** The user pays from their own USDC, and Privy sponsorship is never used:
    - Solana swaps simulate the user's own transaction first, including fees and account rent.
      If it can pay, Jupiter V2 `/build` is used with no gasless minimum. Otherwise an executable
@@ -59,18 +66,37 @@ Network details are shown when needed to choose a deposit or withdrawal route.
      the exact message and signatures, and settlement reads actual on-chain balance changes.
    - Base: supported USDC authorization routes use the venue's relayer. Actions that need the user's
      native gas can prepare a bounded **CoW** USDC → ETH order.
-7. **Atlas Links.** Money anyone can claim with a link. The sender's phone makes the link's secret (an EVM
+7. **Pay out abroad.** `GET /v1/payouts/countries` lists where money can go: Nigeria to a bank through
+   Daya, and 15 more countries (Kenya, Ghana, South Africa, the CFA franc countries, the Philippines,
+   Brazil, Canada, Australia) in their own stablecoin on Celo. A payout abroad is one gasless
+   authorization from Spendable: Relay carries the USDC to Celo and its receiver swaps it through Mento
+   into the recipient's wallet, or an Atlas user's by @handle. Mento's rates stop on weekends, so quotes
+   then say when it opens again.
+8. **Atlas Links.** Money anyone can claim with a link. The sender's phone makes the link's secret (an EVM
    key) and the plan funds its escrow on Base. The friend opens the link and signs in. Claim preparation
    compares Base and Solana routes and requires the guaranteed USDC output to cover the original gift
-   principal. The bridge verifies a payout signed using the secret the claimer holds. The sender can
+   principal. The bridge verifies a payout signed using the secret the claimer holds. The receiver can
+   also claim without an account, straight to a Nigerian bank or to an @handle
+   (`/v1/cashlinks/{id}/quote` → `/claim-to`). Relay's payout fee is priced live and added by the
+   sender, so it never comes out of the gift. A link paid from Arc cash is held on Arc. The sender can
    reclaim an unclaimed gift; after 30 days only the sender can reclaim it.
-8. **Track records.** Every spot fill is kept, so each holding shows its average entry and gain or loss;
+9. **Track records.** Every spot fill is kept, so each holding shows its average entry and gain or loss;
    meme cards on Home are made from it. Activity includes deposits, sends, withdrawals, trades and predictions,
    with pending states and transaction IDs. Home shows six recent actions and links to the full history.
    Bank recipient suggestions filter saved recents as the user types an account number.
-9. **Predictions.** Polymarket events and outcome shares, paid from the balance. The user's device signs
-   and submits venue requests; cash returned to Atlas lands the amount entered, with fees added on top.
-10. **Money emails.** Senviok sends event updates to the user's sign-in address, with an opt-out in Profile.
+10. **Predictions.** Polymarket events and outcome shares, paid from Trading. **For you** ranks events for
+    the user's country and is served at once from its last copy; topics are whole events from
+    Polymarket's own tags; a market comes with its event's other options. The user's device signs and
+    submits venue requests; cash returned to Atlas lands the amount entered, with fees added on top.
+11. **Savings** have their own balance, outside the Home total: Morpho and Aave on Base, Jupiter Lend and
+    Jito on Solana, and Blend on Stellar, lent from the user's own Stellar wallet (a new wallet first gets
+    the little XLM it must keep, bought with the same cash).
+12. **Friends.** @handles, photos, Recents and Favourites.
+13. **Money emails and push.** Senviok sends event updates to the sign-in address, with an opt-out in
+    Profile; push notifications and price alerts reach devices that allow them.
+14. **Atlas HQ.** Owner-only metrics and live activity (`/v1/owner/*`) for a separate private dashboard,
+    behind a password checked against an Argon2 hash. Without `ATLAS_HQ_PASSWORD_HASH` these routes
+    don't exist.
 
 ---
 
@@ -87,12 +113,15 @@ Network details are shown when needed to choose a deposit or withdrawal route.
 | **Ref Finance** | NEAR tokens beyond 1Click's list: search, holdings and swaps through Ref pools, signed with one-use device approvals. Pool discovery depends on Ref's indexer. |
 | **Polymarket** | Live events, outcome-share buy/sell, resolved claims and exact-output cash return; the phone signs and submits authentication, orders and wallet actions. |
 | **Kora** | User-paid USDC transfers for the Solana gas-reserve fallback; Atlas does not sponsor gas. |
-| **Daya** | Nigerian bank top-ups and payouts, with quote totals and receipt status. |
-| **Relay** | Cash funding between Base and Solana, Hyperliquid funding and Atlas Link payouts. |
+| **Daya** | Nigerian bank top-ups and payouts, with quote totals and receipt status. `/health` shows the last refusal and which key is running. |
+| **Mento (Celo)** | Payouts abroad in local stablecoins (KESm, GHSm, ZARm, XOFm, PHPm, BRLm, CADm, AUDm), and swapping local coins held on Celo back to USDC. |
+| **Circle CCTP** | Moving USDC on Arc into Spendable on Base. |
+| **Blend (Stellar)** | Savings in Blend's Fixed USDC pool, from the user's own Stellar wallet. |
+| **Relay** | Cash funding between Base and Solana, Hyperliquid funding, Atlas Link payouts, payouts to Celo, and Celo and Arc deposit addresses. |
 | **Layerswap** | Compatibility and settlement tracking for existing cross-chain funding intents. |
 | **CoW Protocol** | The Base gas tank: a USDC permit plus a USDC → ETH order, settled by a solver who pays the gas. |
 | **Hyperliquid** | Crypto perps and `xyz` stocks, commodities, indices and currencies; Relay margin funding, position open/close, take-profit, stop-loss and candles. The user approves a restricted per-user trading agent; withdrawals require the user's wallet authorization. |
-| **Morpho, Aave, Jupiter Lend, Jito** | Earn: Morpho's three largest curated USDC vaults on Base (Gauntlet, Spark, Steakhouse), Aave USDC on Base, Jupiter Lend (USDC, USDT, JupUSD, USDS, EURC), SOL staking. Best rate first. |
+| **Morpho, Aave, Jupiter Lend, Jito, Blend** | Savings: Morpho's three largest curated USDC vaults on Base (Gauntlet, Spark, Steakhouse), Aave USDC on Base, Jupiter Lend (USDC, USDT, JupUSD, USDS, EURC), SOL staking, Blend on Stellar. Best rate first. |
 | **GeckoTerminal, CoinGecko, DexScreener** | Charts for coins beyond Jupiter; the CoinGecko listing that marks a searched coin verified (exact contract, per chain); Sui search. |
 | **Senviok** | Transaction and position emails sent to the sign-in address, with an opt-out in Profile. |
 | **Helius** | Solana RPC in production (any keyed RPC works). |
@@ -143,9 +172,9 @@ flowchart LR
   BRIDGE --> PRIVY[Privy]
   API --> JUP[Jupiter] & KYBER[KyberSwap] & UNI[Uniswap v3] & ONECLICK[NEAR Intents 1Click]
   API --> RELAY[Relay] & LS[Layerswap] & COW[CoW Protocol]
-  API --> HL[Hyperliquid] & EARN[Morpho · Aave · Jupiter Lend · Jito]
-  BRIDGE --> CETUS[Cetus / Sui] & REF[Ref / NEAR] & PM[Polymarket / Polygon]
-  API --> RPC[(Solana · Base · Sui · NEAR · Monad · Arc RPCs)]
+  API --> HL[Hyperliquid] & EARN[Morpho · Aave · Jupiter Lend · Jito] & MENTO[Mento / Celo]
+  BRIDGE --> CETUS[Cetus / Sui] & REF[Ref / NEAR] & PM[Polymarket / Polygon] & BLEND[Blend / Stellar]
+  API --> RPC[(Solana · Base · Sui · NEAR · Monad · Celo · Stellar · Arc RPCs)]
   API --> PG[(Postgres)]
 ```
 
@@ -153,7 +182,13 @@ flowchart LR
 crates/engine-service      The HTTP API: balance, markets, trades, perps, earn, friends, deposits, intents.
   src/markets.rs           Catalog, quotes, plans, unified cash, gas tanks, intent state machine.
   src/near_intents.rs      1Click buys, deposits, Sui/NEAR/Monad holdings, charts and verification.
-  src/earn.rs              Morpho, Aave, Jupiter Lend, Jito.
+  src/earn.rs, blend.rs     Savings: Morpho, Aave, Jupiter Lend, Jito; Blend on Stellar.
+  src/pockets.rs           Spendable and Trading, and moves between them (and in from Celo and Arc).
+  src/payouts.rs, celo.rs  Payouts abroad through Mento, and cash held on Celo.
+  src/cashlinks.rs         Atlas Links: escrow, claims, claims to a bank or @handle.
+  src/predictions.rs       Polymarket events, For you, topics, comments (comments.rs).
+  src/pin.rs               The payment PIN.
+  src/owner.rs             Atlas HQ's owner-only metrics and live activity.
   src/hl.rs                Hyperliquid perps: markets, positions, quotes, margin, orders, cash-out.
   src/gasless.rs           Prepares checked device typed-data authorizations and verifies the result.
   privy-bridge/            Node sidecar: token checks, one-use device approvals, signature verification.
@@ -204,10 +239,19 @@ out is in the user's display currency.
 | GET · POST | `/v1/cashlinks/{escrow}` (public) · `/v1/cashlinks/{escrow}/claim` | An Atlas Link, and claiming it |
 | POST | `/v1/sends/quote` → `/v1/sends/quote/{id}/execute` | Send to a friend |
 | GET | `/v1/deposit/networks` · POST `/v1/deposit/quote` · GET `/v1/deposit/status` | Deposits from other networks |
+| GET | `/v1/payouts/countries` (public) · POST `/v1/payouts/quote` → `/v1/payouts/quotes/{id}/execute` | Pay out: Nigeria to a bank, 15 more countries in their own stablecoin on Celo, to an address or `handle` |
+| GET · POST | `/v1/cashlinks/{id}/banks` · `/guess` · `/quote` → `/claim-to` | Claim an Atlas Link to a bank or an @handle without signing in |
+| GET · POST | `/v1/friends` | Recents and Favourites |
+| GET · POST | `/v1/me/pin` · `/authorize` · `/verify` · `/consume` | Set and check the payment PIN |
+| GET | `/v1/predictions/feed` | For you, ranked for the user's country |
+| GET · POST | `/v1/notifications` · `/v1/price-alerts` | Notifications, push registration and price alerts |
+| POST · GET | `/v1/asset-shares` · `/v1/asset-shares/{code}` | Short links to an asset page |
+| POST · GET | `/v1/owner/session` · `/v1/owner/metrics` · `/v1/owner/live` | Atlas HQ, owner only (404 unless a password hash is set) |
 | GET · POST | `/v1/predictions/markets/{id}/comments` · POST `/v1/predictions/comments/{id}/delete` | A market's comments (newest first, 30 a page) signed with @handles; posting needs a handle, one line up to 280 characters, no links, one every 15 seconds and 30 an hour; only your own can be deleted |
 | GET | `/v1/withdrawals/networks` · POST `/v1/withdrawals/quote` → `/v1/withdrawals/quote/{id}/execute` | Withdraw to a wallet: cash leaves as USDC on Solana or Base, or any deposit coin, sent by 1Click to a pasted address; the amount entered is what the recipient gets, and fees go on top |
 
-Money is represented as `{amount: "<decimal>", currency: "NGN|USD|EUR|GBP|ZAR|KES|GHS"}`.
+Money is represented as `{amount: "<decimal>", currency: "NGN|USD|EUR|GBP|…"}`, in any of the 36
+display currencies.
 Quotes provide the reviewed amount and fees; intent responses provide the prepared signing steps
 and settlement state. Account and money routes are authenticated; public link previews expose no
 wallet signing credentials.
@@ -261,7 +305,9 @@ Demo authentication is restricted to a loopback listener. Do not enable it on a 
 | `DATABASE_URL` | Persistent intents, account data, PINs, receipts, notifications and price alerts |
 | `ATLAS_PIN_PEPPER` | Optional stable PIN secret, at least 24 characters; otherwise the Privy secret is used |
 | `ATLAS_SOLANA_MAINNET_RPC_URL`, `ATLAS_BASE_MAINNET_RPC_URL` | Mainnet RPC overrides |
-| `ATLAS_MONAD_MAINNET_RPC_URL`, `ATLAS_NEAR_MAINNET_RPC_URL`, `ATLAS_ARC_RPC_URL`, `SUI_FULLNODE_URL` | Additional network RPC overrides |
+| `ATLAS_MONAD_MAINNET_RPC_URL`, `ATLAS_NEAR_MAINNET_RPC_URL`, `ATLAS_ARC_RPC_URL`, `ATLAS_CELO_RPC_URL`, `SUI_FULLNODE_URL` | Additional network RPC overrides |
+| `STELLAR_HORIZON_URL`, `STELLAR_RPC_URL` | Stellar overrides for Blend savings |
+| `KORA_API_KEY`, `ATLAS_KORA_RPC_URL` | The user-paid Solana fee fallback |
 | `JUPITER_API_KEY`, `NEAR_INTENTS_API_KEY`, `RELAY_API_KEY` | Provider credentials where supported |
 | `DAYA_API_KEY`, `DAYA_WEBHOOK_SECRET` | Bank integration and verified provider webhooks |
 | `ATLAS_FEE_NEAR_ACCOUNT` | Fee recipient required for configured wallet withdrawals |
@@ -270,7 +316,9 @@ Demo authentication is restricted to a loopback listener. Do not enable it on a 
 | `SENVIOK_API_KEY`, `ATLAS_EMAIL_FROM`, `ATLAS_EMAIL_FROM_NAME` | Transaction email delivery and verified sender |
 | `EXPO_PUSH_ACCESS_TOKEN` | Optional Expo push transport access token |
 | `HYPERLIQUID_RELAY_URL`, `HYPERLIQUID_RELAY_SECRET` | Optional relay configured with `scripts/hyperliquid-relay.js` |
-| `ATLAS_ALLOWED_ORIGINS` | Additional exact browser origins |
+| `ATLAS_ALLOWED_ORIGINS` | Additional exact browser origins, comma-separated (a malformed entry stops start-up) |
+| `ATLAS_HQ_PASSWORD_HASH` | Argon2 hash of the Atlas HQ password; without it the owner routes don't exist |
+| `ATLAS_ANDROID_MIN_VERSION` | Optional: the oldest Android app that still works with this engine, so older installs are told to update |
 | `ATLAS_BALANCE_BIND` | HTTP listen address; defaults to loopback port 3000 |
 | `ATLAS_WEB_DIR` | Directory containing the exported Atlas website |
 
@@ -325,6 +373,9 @@ resolve to the latest signed release APK. Website deployments do not update inst
 - Market data, exchange rates, network costs, bank settlement and notification delivery depend on providers.
 - Prediction trading checks device eligibility; restricted connections cannot trade.
 - Price-alert checks and push processing run while the service is active. Free Render services can sleep.
+- After a database outage the engine restarts itself once the database is back, and `/health` says
+  when the database is down.
+- Payouts abroad follow Mento's hours; weekend quotes say when they reopen.
 - A returning account must verify its existing payment PIN. PIN changes require the current PIN;
   ordinary login does not provide a forgotten-PIN reset.
 
