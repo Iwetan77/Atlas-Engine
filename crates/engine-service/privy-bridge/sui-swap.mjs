@@ -1,4 +1,4 @@
-// Swaps SUI in a user's own Privy Sui wallet into another Sui coin (Cetus aggregator), signed with
+// Swaps SUI in a user's own Privy Sui wallet into another Sui coin (Cetus, or Aftermath as backup), signed with
 // device-approved Privy rawSign: no login token or server key can sign for this wallet.
 import {PreparedSales, salePermission} from './prepared-sale.mjs';
 import {AggregatorClient, Env} from '@cetusprotocol/aggregator-sdk';
@@ -79,23 +79,116 @@ export function serializedSignature(signatureHex, publicKey) {
   return toSerializedSignature({signature, signatureScheme: 'ED25519', publicKey});
 }
 
-// What `amount` MIST of SUI buys of `coinType` right now.
-export async function quoteSwap(coinType, amount, sender) {
+// Two routers: Cetus first, Aftermath when Cetus has no route or its price is short of what the buy or
+// sale needs. When neither is enough, both are asked once more a moment later (prices tick). A route is
+// Cetus's own router object, or {aftermath, amountOut} from Aftermath; swapTransaction builds either.
+const AFTERMATH = 'https://aftermath.finance/api/router';
+// Aftermath's JSON writes big integers as "123n".
+export const aftermathJson = {
+  stringify: (value) => JSON.stringify(value, (_, v) => (typeof v === 'bigint' ? `${v}n` : v)),
+  parse: (text) => JSON.parse(text, (_, v) => (typeof v === 'string' && /^-?[0-9]+n$/.test(v) ? BigInt(v.slice(0, -1)) : v)),
+};
+async function aftermathCall(path, body) {
+  const response = await fetch(`${AFTERMATH}/${path}`, {method: 'POST', headers: {'content-type': 'application/json'},
+    body: aftermathJson.stringify(body), signal: AbortSignal.timeout(15_000)});
+  const text = await response.text();
+  if (!response.ok) throw new Error(`Aftermath: ${text.slice(0, 120)}`);
+  return aftermathJson.parse(text);
+}
+async function cetusRoute(from, target, amount, sender) {
   const aggregator = new AggregatorClient({signer: sender, client: client(), env: Env.Mainnet});
-  const router = await aggregator.findRouters({from: SUI, target: coinType, amount: String(amount), byAmountIn: true});
-  if (!router || router.insufficientLiquidity || router.error) throw new Error('no Sui route for this coin');
+  const router = await aggregator.findRouters({from, target, amount: String(amount), byAmountIn: true});
+  if (!router || router.insufficientLiquidity || router.error || BigInt(router.amountOut ?? 0) <= 0n) throw new Error('no Cetus route');
   return router;
 }
+export async function aftermathRoute(from, target, amount) {
+  const route = await aftermathCall('trade-route', {coinInType: from, coinOutType: target, coinInAmount: BigInt(amount)});
+  const out = route?.coinOut?.amount;
+  if (typeof out !== 'bigint' || out <= 0n || route.coinIn?.amount !== BigInt(amount) || !sameCoin(route.coinOut.type, target)) {
+    throw new Error('no Aftermath route');
+  }
+  return {aftermath: route, amountOut: out};
+}
+// The first route that is `enough`, trying each venue in order, twice; otherwise the best seen (the
+// caller's own check then says the price changed), or no route at all.
+export async function pickRoute(venues, enough = () => true, pause = 1500) {
+  let best = null;
+  for (let round = 0; round < 2; round++) {
+    if (round) await new Promise((done) => setTimeout(done, pause));
+    for (const venue of venues) {
+      try {
+        const route = await venue();
+        if (enough(BigInt(route.amountOut))) return route;
+        if (!best || BigInt(route.amountOut) > BigInt(best.amountOut)) best = route;
+      } catch {}
+    }
+  }
+  if (best) return best;
+  throw new Error('no Sui route for this coin');
+}
+// At least `minimumOut` after the 1% slippage every swap is built with.
+const covers = (minimumOut) => (out) => minimumOut === undefined || out * 99n / 100n >= BigInt(minimumOut);
+function findRoute(from, target, amount, sender, minimumOut) {
+  return pickRoute([() => cetusRoute(from, target, amount, sender), () => aftermathRoute(from, target, amount)], covers(minimumOut));
+}
+// The unsigned swap for a route, from `sender`'s wallet back to it.
+export async function swapTransaction(route, sender) {
+  if (route.aftermath) {
+    const {txKind} = await aftermathCall('v1/transactions/trade', {walletAddress: sender, completeRoute: route.aftermath, slippage: SLIPPAGE});
+    if (typeof txKind !== 'string') throw new Error('Aftermath sent no transaction');
+    const txb = Transaction.fromKind(txKind);
+    txb.setSender(sender);
+    return txb;
+  }
+  const txb = new Transaction();
+  txb.setSender(sender);
+  await new AggregatorClient({signer: sender, client: client(), env: Env.Mainnet}).fastRouterSwap({router: route, txb, slippage: SLIPPAGE});
+  return txb;
+}
 
-export async function quoteSale(coinType, amount, sender) {
+// Aftermath builds its transaction on its own server, and the device approves the bytes as they are. So
+// before anything is signed, a dry run must show it only swaps this wallet's coin for the coin it buys,
+// back into this same wallet: nothing paid to anyone else, no other coin touched, no more spent than the
+// amount (and the fee), at least the minimum received, no object handed to another owner.
+export function checkSwapOutcome({tx, sender, from, to, amountIn, minimumOut, gasBudget}) {
+  if (!tx?.status?.success) throw new Error('the swap failed its dry run');
+  const net = new Map([[from, 0n], [to, 0n], [SUI, 0n]]);
+  for (const c of tx.balanceChanges ?? []) {
+    if (c.address !== sender) throw new Error('the swap would pay another wallet');
+    const coin = [from, to, SUI].find((t) => sameCoin(t, c.coinType));
+    if (!coin) throw new Error('the swap would move another coin');
+    net.set(coin, net.get(coin) + BigInt(c.amount));
+  }
+  for (const o of tx.effects?.changedObjects ?? []) {
+    const owner = o.outputOwner;
+    if (owner && owner.$kind !== 'Shared' && !(owner.$kind === 'AddressOwner' && owner.AddressOwner === sender)) {
+      throw new Error('the swap would hand an object to another owner');
+    }
+  }
+  const fee = BigInt(gasBudget);
+  // The network fee comes out of SUI: on a buy from what's spent, on a sale from what arrives.
+  const spent = -net.get(from), got = net.get(to);
+  if (spent > BigInt(amountIn) + (sameCoin(from, SUI) ? fee : 0n)) throw new Error('the swap would spend more than the amount');
+  if (got + (sameCoin(to, SUI) ? fee : 0n) < BigInt(minimumOut)) throw new Error('the swap would pay less than its minimum');
+}
+async function checkSwap(txBytes, route, sender) {
+  if (!route.aftermath) return;
+  const simulated = await client().simulateTransaction({transaction: txBytes, include: {balanceChanges: true, effects: true}});
+  checkSwapOutcome({tx: simulated.Transaction ?? simulated.FailedTransaction, sender,
+    from: route.aftermath.coinIn.type, to: route.aftermath.coinOut.type, amountIn: route.aftermath.coinIn.amount,
+    minimumOut: route.amountOut * 99n / 100n, gasBudget: Transaction.from(txBytes).getData().gasData.budget});
+}
+
+// What `amount` MIST of SUI buys of `coinType` right now.
+export async function quoteSwap(coinType, amount, sender, minimumOut) {
+  return findRoute(SUI, coinType, amount, sender, minimumOut);
+}
+
+export async function quoteSale(coinType, amount, sender, minimumOut) {
   if (!/^0x[0-9a-fA-F]{1,64}::[A-Za-z_][A-Za-z0-9_]*::[A-Za-z_][A-Za-z0-9_]*$/.test(coinType) ||
       coinType === SUI || BigInt(amount) <= 0n) throw new Error('invalid sale');
-  const aggregator = new AggregatorClient({signer:sender,client:client(),env:Env.Mainnet});
-  const route = await aggregator.findRouters({from:coinType,target:SUI,amount:String(amount),byAmountIn:true});
-  if (!route || route.error || route.insufficientLiquidity || BigInt(route.amountOut ?? 0) <= 0n) {
-    throw new Error('no sale route');
-  }
-  return route;
+  try { return await findRoute(coinType, SUI, amount, sender, minimumOut); }
+  catch { throw new Error('no sale route'); }
 }
 
 // The gas budget this sale's swap will get when it's built to sign (MIST), or null when the wallet
@@ -107,9 +200,7 @@ export async function quoteSale(coinType, amount, sender) {
 // needs 0.0155), so it isn't used.
 export const SALE_GAS_UNKNOWN_BELOW = 50_000_000n;
 export async function saleGasBudget(router, sender) {
-  const aggregator=new AggregatorClient({signer:sender,client:client(),env:Env.Mainnet});
-  const txb=new Transaction();txb.setSender(sender);
-  await aggregator.fastRouterSwap({router,txb,slippage:SLIPPAGE});
+  const txb=await swapTransaction(router,sender);
   txb.setGasPayment([]);
   try {
     await txb.build({client:client()});
@@ -129,7 +220,7 @@ export async function prepareSale({intentId,wallet,userId,userJwt,accessToken}) 
   if (BigInt(scope.amount) <= 0n || BigInt(scope.amount) > held) {
     throw new Error('the sell amount exceeds your holding');
   }
-  const router = await quoteSale(scope.coinType,scope.amount,wallet.address);
+  const router = await quoteSale(scope.coinType,scope.amount,wallet.address,scope.minimumOut);
   if (BigInt(router.amountOut)*99n/100n < BigInt(scope.minimumOut)) throw new Error('sale price changed');
   return {saleId:sales.put(scope,userJwt,router),scope};
 }
@@ -143,11 +234,9 @@ export async function commitSale({saleId,scope,wallet,userId,userJwt,rawSign}) {
   const held = await coinBalance(wallet.address,approved.coinType);
   if (held < BigInt(approved.amount)) throw new Error('holding changed');
   const publicKey = walletPublicKey(wallet.public_key,wallet.address);
-  const aggregator = new AggregatorClient({signer:wallet.address,client:client(),env:Env.Mainnet});
-  const txb = new Transaction();
-  txb.setSender(wallet.address);
-  await aggregator.fastRouterSwap({router,txb,slippage:SLIPPAGE});
+  const txb = await swapTransaction(router,wallet.address);
   const txBytes = await txb.build({client:client()});
+  await checkSwap(txBytes,router,wallet.address);
   if (Date.now() >= approved.expiresAtUnixMs) throw new Error('sale expired');
   const signature = serializedSignature(await rawSign(`0x${toHex(intentMessage(txBytes))}`),publicKey);
   if (!(await publicKey.verifyTransaction(txBytes,signature))) throw new Error('signature did not verify');
@@ -164,10 +253,9 @@ export async function buildSale({saleId,scope,wallet,userId,userJwt}) {
 export async function buildSaleTransaction({wallet,approved,router}) {
   if(approved.address!==wallet.address || BigInt(router.amountOut)*99n/100n<BigInt(approved.minimumOut))throw new Error('sale changed');
   if(await coinBalance(wallet.address,approved.coinType)<BigInt(approved.amount))throw new Error('holding changed');
-  const aggregator=new AggregatorClient({signer:wallet.address,client:client(),env:Env.Mainnet});
-  const txb=new Transaction();txb.setSender(wallet.address);
-  await aggregator.fastRouterSwap({router,txb,slippage:SLIPPAGE});
+  const txb=await swapTransaction(router,wallet.address);
   const txBytes=await txb.build({client:client()});
+  await checkSwap(txBytes,router,wallet.address);
   checkSaleGas(txb.getData().gasData.budget,await suiBalance(wallet.address));
   return {txBytes,message:`0x${toHex(intentMessage(txBytes))}`,scope:approved};
 }
@@ -249,13 +337,11 @@ export async function buildSuiSwap({wallet, coinType, amount, reserve, minimumOu
     const spendable = balance > BigInt(reserve) ? balance - BigInt(reserve) : 0n;
     const input = BigInt(amount) < spendable ? BigInt(amount) : spendable;
     if (input <= 0n) throw new Error('no SUI to swap yet');
-    const router = await quoteSwap(coinType, input, wallet.address);
+    const router = await quoteSwap(coinType, input, wallet.address, minimumOut);
     checkRecoveryQuote({minimumOut,expiresAtUnixMs,output:router.amountOut.toString()});
-    const aggregator = new AggregatorClient({signer: wallet.address, client: client(), env: Env.Mainnet});
-    const txb = new Transaction();
-    txb.setSender(wallet.address);
-    await aggregator.fastRouterSwap({router, txb, slippage: SLIPPAGE});
+    const txb = await swapTransaction(router, wallet.address);
     const txBytes = await txb.build({client: client()});
+    await checkSwap(txBytes, router, wallet.address);
     return {txBytes, input, message: `0x${toHex(intentMessage(txBytes))}`};
   } catch (error) {
     const reason = String(error?.message ?? error);

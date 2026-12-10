@@ -188,3 +188,55 @@ test('a wallet too short of SUI to measure its sale needs what the engine buys f
   // More than the costliest Cetus sale measured (0.02364 SUI, 2026-12-03).
   assert.ok(SALE_GAS_UNKNOWN_BELOW>23_640_000n);
 });
+
+test('Aftermath JSON keeps big amounts exact both ways', async () => {
+  const {aftermathJson} = await import('./sui-swap.mjs');
+  assert.equal(aftermathJson.stringify({coinInAmount: 18446744073709551615n, slippage: 0.01}), '{"coinInAmount":"18446744073709551615n","slippage":0.01}');
+  assert.deepEqual(aftermathJson.parse('{"coinOut":{"amount":"58839935n","type":"0x2::sui::SUI"},"note":"12 n"}'),
+    {coinOut: {amount: 58839935n, type: '0x2::sui::SUI'}, note: '12 n'});
+});
+
+test('Cetus first; Aftermath when Cetus fails or is short; once more a moment later; else the best seen', async () => {
+  const {pickRoute} = await import('./sui-swap.mjs');
+  const calls = [];
+  const venue = (name, ...outs) => async () => {
+    calls.push(name);
+    const out = outs.shift();
+    if (out === undefined) throw new Error(`${name} down`);
+    return {name, amountOut: out};
+  };
+  const enough = (out) => out >= 100n;
+  assert.equal((await pickRoute([venue('cetus', 120n), venue('aftermath', 150n)], enough, 0)).name, 'cetus');
+  assert.deepEqual(calls.splice(0), ['cetus']);
+  assert.equal((await pickRoute([venue('cetus'), venue('aftermath', 110n)], enough, 0)).name, 'aftermath');
+  assert.equal((await pickRoute([venue('cetus', 90n), venue('aftermath', 105n)], enough, 0)).name, 'aftermath');
+  calls.splice(0);
+  // Both short, then Cetus catches up on the second look.
+  assert.equal((await pickRoute([venue('cetus', 90n, 101n), venue('aftermath', 95n, 95n)], enough, 0)).amountOut, 101n);
+  assert.deepEqual(calls.splice(0), ['cetus', 'aftermath', 'cetus']);
+  // Still short: the best price seen, so the caller says the price changed.
+  assert.equal((await pickRoute([venue('cetus', 90n, 80n), venue('aftermath', 95n, 70n)], enough, 0)).amountOut, 95n);
+  await assert.rejects(pickRoute([venue('cetus'), venue('aftermath')], enough, 0), /no Sui route/);
+});
+
+test('an Aftermath swap is refused unless it only swaps this wallet coin for the bought coin, back into it', async () => {
+  const {checkSwapOutcome} = await import('./sui-swap.mjs');
+  const me = '0x' + 'a'.repeat(64), them = '0x' + 'b'.repeat(64);
+  const SUI = '0x0000000000000000000000000000000000000000000000000000000000000002::sui::SUI', DEEP = '0xdeeb::deep::DEEP';
+  const buy = (balanceChanges, changedObjects = [], success = true) => ({tx: {status: {success}, balanceChanges, effects: {changedObjects}},
+    sender: me, from: SUI, to: DEEP, amountIn: 1_000n, minimumOut: 500n, gasBudget: 50n});
+  const mine = {$kind: 'AddressOwner', AddressOwner: me};
+  checkSwapOutcome(buy([{address: me, coinType: SUI, amount: '-1040'}, {address: me, coinType: DEEP, amount: '520'}],
+    [{outputOwner: {$kind: 'Shared'}}, {outputOwner: mine}, {outputOwner: undefined}]));
+  // A sale: the fee comes out of the SUI that arrives.
+  checkSwapOutcome({tx: {status: {success: true}, balanceChanges: [{address: me, coinType: DEEP, amount: '-1000'}, {address: me, coinType: '0x2::sui::SUI', amount: '470'}]},
+    sender: me, from: DEEP, to: SUI, amountIn: 1_000n, minimumOut: 500n, gasBudget: 50n});
+  const refused = (input, why) => assert.throws(() => checkSwapOutcome(input), why);
+  refused(buy([{address: me, coinType: SUI, amount: '-1000'}, {address: me, coinType: DEEP, amount: '520'}], [], false), /dry run/);
+  refused(buy([{address: me, coinType: SUI, amount: '-1000'}, {address: them, coinType: DEEP, amount: '520'}]), /another wallet/);
+  refused(buy([{address: me, coinType: SUI, amount: '-1000'}, {address: me, coinType: DEEP, amount: '520'}, {address: me, coinType: '0xc::usdc::USDC', amount: '-9'}]), /another coin/);
+  refused(buy([{address: me, coinType: SUI, amount: '-1100'}, {address: me, coinType: DEEP, amount: '520'}]), /more than the amount/);
+  refused(buy([{address: me, coinType: SUI, amount: '-1000'}, {address: me, coinType: DEEP, amount: '499'}]), /less than its minimum/);
+  refused(buy([{address: me, coinType: SUI, amount: '-1000'}, {address: me, coinType: DEEP, amount: '520'}], [{outputOwner: {$kind: 'AddressOwner', AddressOwner: them}}]), /another owner/);
+  refused(buy([{address: me, coinType: SUI, amount: '-1000'}, {address: me, coinType: DEEP, amount: '520'}], [{outputOwner: {$kind: 'ObjectOwner', ObjectOwner: them}}]), /another owner/);
+});
