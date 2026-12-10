@@ -8,6 +8,7 @@ mod blend;
 mod cashlinks;
 mod celo;
 mod comments;
+mod countries;
 mod daya;
 mod earn;
 mod emails;
@@ -123,6 +124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     std::sync::LazyLock::force(&STARTED);
     pause::load().await?;
+    countries::load().await?;
     let notifications = notifications::NotificationState::new().await?;
     let push = push::PushState::new(notifications.pg.clone()).await?;
     let asset_shares = asset_share::ShareState::new(notifications.pg.clone()).await?;
@@ -330,6 +332,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/v1/owner/pause",
             get(owner::pause_state).post(owner::pause_switch),
         )
+        .route("/v1/me/country", post(countries::set))
         .route("/v1/predictions/markets", get(predictions::markets))
         .route("/v1/predictions/feed", get(predictions::feed))
         .route("/v1/predictions/markets/{id}", get(predictions::market))
