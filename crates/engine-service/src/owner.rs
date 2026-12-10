@@ -1,14 +1,28 @@
 // Atlas's own numbers, for its owner only: people, volume by chain, the path from sign-up to a
-// first trade, bank money, what people use. Read-only over the same tables the app writes. The
-// owner is whoever's Privy id is listed in ATLAS_OWNER_IDS (comma separated); everyone else, and
-// every caller when that's unset, gets 404 as if the page didn't exist.
+// first trade, bank money, what people use. Read-only over the same tables the app writes.
+// The owner signs in to HQ with a password. Only its argon2 hash is kept, in
+// ATLAS_HQ_PASSWORD_HASH; with that unset every route here answers 404 as if it didn't exist.
+// A right password gets a 12-hour session; wrong ones are slowed and limited.
 
 use super::*;
+use argon2::{
+    password_hash::{PasswordHash, PasswordVerifier},
+    Argon2,
+};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::{LazyLock, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DAY_MS: i64 = 86_400_000;
+const SESSION: Duration = Duration::from_secs(12 * 3600);
+// Wrong passwords: 5 from one address, 20 from everyone, each per 15 minutes.
+const TRIES_PER_ADDRESS: usize = 5;
+const TRIES_IN_ALL: usize = 20;
+const TRY_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+static SESSIONS: LazyLock<Mutex<HashMap<String, Instant>>> = LazyLock::new(Default::default);
+static MISSES: LazyLock<Mutex<Vec<(Instant, String)>>> = LazyLock::new(Default::default);
 
 fn hidden() -> ApiError {
     (StatusCode::NOT_FOUND, "Not found".into())
@@ -20,40 +34,118 @@ fn unavailable(error: impl std::fmt::Display) -> ApiError {
         "The numbers couldn't load. Try again in a minute.".into(),
     )
 }
-
-async fn owner_only(state: &AppState, headers: &HeaderMap) -> Result<(), ApiError> {
-    let owners = env::var("ATLAS_OWNER_IDS").unwrap_or_default();
-    let owners: Vec<&str> = owners
-        .split(',')
-        .map(str::trim)
-        .filter(|o| !o.is_empty())
-        .collect();
-    if owners.is_empty() {
-        return Err(hidden());
-    }
-    let user = app_balance::verified_wallets(state, headers)
-        .await
-        .map_err(|_| hidden())?;
-    if owners.contains(&user.user_id.as_str()) {
-        Ok(())
-    } else {
-        Err(hidden())
-    }
+fn password_hash() -> Option<String> {
+    env::var("ATLAS_HQ_PASSWORD_HASH")
+        .ok()
+        .map(|h| h.trim().to_owned())
+        .filter(|h| h.starts_with("$argon2"))
+}
+// The caller's address as Render's proxy saw it: the last X-Forwarded-For entry, the one it added.
+fn address(headers: &HeaderMap) -> String {
+    headers
+        .get("x-forwarded-for")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit(',').next())
+        .map(|v| v.trim().to_owned())
+        .unwrap_or_default()
 }
 
-// GET /v1/owner: 200 for the owner (the app shows the dashboard's menu row), else 404.
-pub(super) async fn check(
-    State(state): State<AppState>,
+#[derive(Deserialize)]
+pub(super) struct SignIn {
+    password: String,
+}
+
+// POST /v1/owner/session {password}: a session token for HQ.
+pub(super) async fn sign_in(
     headers: HeaderMap,
+    Json(body): Json<SignIn>,
 ) -> Result<Json<Value>, ApiError> {
-    owner_only(&state, &headers).await?;
-    Ok(Json(json!({"owner": true})))
+    let Some(hash) = password_hash() else {
+        return Err(hidden());
+    };
+    let from = address(&headers);
+    {
+        let mut misses = MISSES.lock().map_err(unavailable)?;
+        misses.retain(|(at, _)| at.elapsed() < TRY_WINDOW);
+        if misses.len() >= TRIES_IN_ALL
+            || misses.iter().filter(|(_, a)| *a == from).count() >= TRIES_PER_ADDRESS
+        {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many tries. Wait 15 minutes.".into(),
+            ));
+        }
+    }
+    let password = body.password;
+    let right = tokio::task::spawn_blocking(move || matches(&hash, &password))
+        .await
+        .unwrap_or(false);
+    if !right {
+        MISSES
+            .lock()
+            .map_err(unavailable)?
+            .push((Instant::now(), from));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        return Err((StatusCode::UNAUTHORIZED, "Wrong password".into()));
+    }
+    let token = {
+        use rand::RngCore;
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let mut sessions = SESSIONS.lock().map_err(unavailable)?;
+    sessions.retain(|_, at| at.elapsed() < SESSION);
+    sessions.insert(token.clone(), Instant::now());
+    Ok(Json(
+        json!({"token": token, "expiresInSeconds": SESSION.as_secs()}),
+    ))
+}
+
+// POST /v1/owner/session/end: signs the session out.
+pub(super) async fn sign_out(headers: HeaderMap) -> Json<Value> {
+    if let Some(token) = bearer(&headers) {
+        if let Ok(mut sessions) = SESSIONS.lock() {
+            sessions.remove(&token);
+        }
+    }
+    Json(json!({"ok": true}))
+}
+
+fn matches(hash: &str, password: &str) -> bool {
+    password.len() <= 256
+        && PasswordHash::new(hash).is_ok_and(|parsed| {
+            Argon2::default()
+                .verify_password(password.as_bytes(), &parsed)
+                .is_ok()
+        })
+}
+
+fn bearer(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get(header::AUTHORIZATION)?
+        .to_str()
+        .ok()?
+        .strip_prefix("Bearer ")
+        .map(|t| t.trim().to_owned())
+}
+
+fn owner_only(headers: &HeaderMap) -> Result<(), ApiError> {
+    if password_hash().is_none() {
+        return Err(hidden());
+    }
+    let token = bearer(headers).ok_or((StatusCode::UNAUTHORIZED, "Sign in".to_string()))?;
+    let sessions = SESSIONS.lock().map_err(unavailable)?;
+    match sessions.get(&token) {
+        Some(at) if at.elapsed() < SESSION => Ok(()),
+        _ => Err((StatusCode::UNAUTHORIZED, "Sign in".into())),
+    }
 }
 
 // A read-only connection of its own, opened on first use and again if it drops.
 async fn database() -> Result<Arc<tokio_postgres::Client>, ApiError> {
-    static HELD: std::sync::LazyLock<tokio::sync::Mutex<Option<Arc<tokio_postgres::Client>>>> =
-        std::sync::LazyLock::new(Default::default);
+    static HELD: LazyLock<tokio::sync::Mutex<Option<Arc<tokio_postgres::Client>>>> =
+        LazyLock::new(Default::default);
     let mut held = HELD.lock().await;
     if let Some(client) = held.as_ref().filter(|c| !c.is_closed()) {
         return Ok(client.clone());
@@ -166,9 +258,8 @@ pub(super) async fn metrics(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
-    owner_only(&state, &headers).await?;
-    static HELD: std::sync::LazyLock<std::sync::Mutex<Option<(Instant, Value)>>> =
-        std::sync::LazyLock::new(Default::default);
+    owner_only(&headers)?;
+    static HELD: LazyLock<Mutex<Option<(Instant, Value)>>> = LazyLock::new(Default::default);
     if let Some((at, value)) = HELD.lock().ok().and_then(|h| h.clone()) {
         if at.elapsed() < Duration::from_secs(60) {
             return Ok(Json(value));
@@ -475,6 +566,62 @@ mod tests {
             super::as_ms(&serde_json::json!("1790000000000")),
             Some(1_790_000_000_000)
         );
+    }
+    #[test]
+    fn hashes_from_the_hq_script_verify() {
+        // Made by atlas-hq/scripts/hash-password.mjs from a dummy password.
+        let hash = "$argon2id$v=19$m=19456,t=2,p=1$nZwPOA/OUGPEzxL0rGQQpw$GbO8YAdhwbTBxHd81/4POJuXaWqhSHNTuhgFBc5IcRc";
+        assert!(super::matches(hash, "dummy-test-password"));
+        assert!(!super::matches(hash, "dummy-test-passworD"));
+        assert!(!super::matches("not a hash", "dummy-test-password"));
+    }
+    #[tokio::test]
+    async fn sign_in_gives_a_session_and_wrong_passwords_are_limited() {
+        use axum::http::HeaderMap;
+        std::env::set_var(
+            "ATLAS_HQ_PASSWORD_HASH",
+            "$argon2id$v=19$m=19456,t=2,p=1$nZwPOA/OUGPEzxL0rGQQpw$GbO8YAdhwbTBxHd81/4POJuXaWqhSHNTuhgFBc5IcRc",
+        );
+        let from = |ip: &str| {
+            let mut h = HeaderMap::new();
+            h.insert("x-forwarded-for", ip.parse().unwrap());
+            h
+        };
+        let try_with = |ip: &str, password: &str| {
+            super::sign_in(
+                from(ip),
+                axum::Json(super::SignIn {
+                    password: password.into(),
+                }),
+            )
+        };
+        assert!(super::owner_only(&HeaderMap::new()).is_err());
+        let wrong = try_with("2.2.2.2", "guess").await.unwrap_err();
+        assert_eq!(wrong.0, axum::http::StatusCode::UNAUTHORIZED);
+        let token = try_with("2.2.2.2", "dummy-test-password").await.unwrap().0["token"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let mut signed = HeaderMap::new();
+        signed.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        assert!(super::owner_only(&signed).is_ok());
+        super::sign_out(signed.clone()).await;
+        assert!(super::owner_only(&signed).is_err());
+        for _ in 0..5 {
+            let _ = try_with("3.3.3.3", "guess").await;
+        }
+        // 5 misses lock 3.3.3.3 out, even with the right password; 2.2.2.2 still gets in.
+        let locked = try_with("3.3.3.3", "dummy-test-password")
+            .await
+            .unwrap_err();
+        assert_eq!(locked.0, axum::http::StatusCode::TOO_MANY_REQUESTS);
+        assert!(try_with("2.2.2.2", "dummy-test-password").await.is_ok());
+    }
+    #[test]
+    fn the_proxy_added_address_counts() {
+        let mut headers = axum::http::HeaderMap::new();
+        headers.insert("x-forwarded-for", "1.1.1.1, 9.9.9.9".parse().unwrap());
+        assert_eq!(super::address(&headers), "9.9.9.9");
     }
     #[test]
     fn chains_fold_into_the_dashboard_set() {
