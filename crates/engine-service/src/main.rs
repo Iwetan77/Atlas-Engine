@@ -214,6 +214,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/assets/{*path}", get(web::asset))
         // Country flags for the account setup (country-flag-icons, MIT).
         .route("/flags/{*path}", get(web::asset))
+        // The landing page's own images (network logos).
+        .route("/landing/{*path}", get(web::asset))
         .route("/favicon.ico", get(web::asset))
         .route("/atlas-icon.png", get(web::asset))
         .route("/atlas-push-sw.js", get(web::asset))
