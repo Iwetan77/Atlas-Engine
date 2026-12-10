@@ -333,6 +333,8 @@ async fn gather(state: &AppState) -> Result<Value, ApiError> {
     let mut assets: HashMap<(String, &'static str), (String, f64, u32)> = HashMap::new();
     let mut chains_of: HashMap<String, (String, String)> = HashMap::new();
     let mut traded = HashSet::new();
+    let mut trade_list: Vec<(i64, f64, &'static str)> = Vec::new();
+    let mut trades_by: HashMap<String, u32> = HashMap::new();
     for row in &trades {
         let (user, asset_id): (String, String) = (row.get(0), row.get(1));
         let usd = row.get::<_, String>(3).parse::<f64>().unwrap_or_default() / 1_000_000.0;
@@ -351,6 +353,8 @@ async fn gather(state: &AppState) -> Result<Value, ApiError> {
             .or_insert((symbol, 0.0, 0));
         asset.1 += usd;
         asset.2 += 1;
+        trade_list.push((at, usd, chain));
+        *trades_by.entry(user.clone()).or_default() += 1;
         traded.insert(user.clone());
         seen(user, Some(at));
     }
@@ -383,8 +387,21 @@ async fn gather(state: &AppState) -> Result<Value, ApiError> {
         }
     }
 
-    // Receipts: the activity feed, and who added money.
+    // A bank deposit or cash-out's receipt isn't updated when Daya finishes; its ramp is.
+    let ramp_status: HashMap<(String, String), String> = ramps
+        .iter()
+        .map(|row| {
+            let p = parse(row.get(1));
+            let amount = p["usdc_units"].to_string().trim_matches('"').to_owned();
+            (
+                (row.get::<_, String>(0), amount),
+                p["status"].as_str().unwrap_or("waiting").to_owned(),
+            )
+        })
+        .collect();
+    // Receipts: the activity feed, who added money, and crypto that arrived.
     let mut funded = HashSet::new();
+    let (mut crypto_in, mut crypto_deposits) = (0.0, 0u32);
     let mut recent = Vec::new();
     for row in &receipts {
         let owner: String = row.get(0);
@@ -394,8 +411,17 @@ async fn gather(state: &AppState) -> Result<Value, ApiError> {
             p["kind"].as_str().unwrap_or(""),
             p["state"].as_str().unwrap_or(""),
         );
-        if matches!(kind, "deposit" | "onramp") && state_name == "filled" {
+        let amount = p["usdcUnits"].to_string().trim_matches('"').to_owned();
+        let state_name = match ramp_status.get(&(owner.clone(), amount)) {
+            Some(status) if matches!(kind, "onramp" | "offramp") => status.as_str(),
+            _ => state_name,
+        };
+        if matches!(kind, "deposit" | "onramp") && matches!(state_name, "filled" | "completed") {
             funded.insert(owner.clone());
+        }
+        if kind == "deposit" && state_name == "filled" {
+            crypto_in += units(&p["usdcUnits"]);
+            crypto_deposits += 1;
         }
         if let Some(at) = at {
             recent.push(json!({"kind":kind,"title":p["title"],"state":state_name,"usd":units(&p["usdcUnits"]),
@@ -508,6 +534,67 @@ async fn gather(state: &AppState) -> Result<Value, ApiError> {
             .count()
     };
 
+    // Retention: people grouped by the week (Monday, UTC) they first did something, and how many
+    // of them did something again in each week after.
+    let week_of = |ms: i64| (ms.div_euclid(DAY_MS) + 3).div_euclid(7);
+    let this_week = week_of(now);
+    let mut cohorts: BTreeMap<i64, (u32, Vec<u32>)> = BTreeMap::new();
+    for times in activity.values() {
+        let Some(first) = times.iter().min().map(|t| week_of(*t)) else {
+            continue;
+        };
+        let weeks: HashSet<i64> = times.iter().map(|t| week_of(*t) - first).collect();
+        let cohort = cohorts
+            .entry(first)
+            .or_insert_with(|| (0, vec![0; (this_week - first + 1).clamp(1, 13) as usize]));
+        cohort.0 += 1;
+        for w in weeks {
+            if let Some(n) = cohort.1.get_mut(w as usize) {
+                *n += 1;
+            }
+        }
+    }
+    let retention: Vec<Value> = cohorts
+        .into_iter()
+        .rev()
+        .take(10)
+        .rev()
+        .map(|(week, (size, weeks))| json!({"week": day((week * 7 - 3) * DAY_MS), "size": size, "weeks": weeks}))
+        .collect();
+    // The last 24 hours, by hour.
+    let hour_now = now.div_euclid(3_600_000);
+    let mut volume_hours: BTreeMap<(i64, &'static str), (f64, u32)> = BTreeMap::new();
+    for (at, usd, chain) in &trade_list {
+        let hour = at.div_euclid(3_600_000);
+        if hour_now - hour < 24 {
+            let e = volume_hours.entry((hour * 3_600_000, chain)).or_default();
+            e.0 += usd;
+            e.1 += 1;
+        }
+    }
+    let mut active_hours: BTreeMap<i64, HashSet<&String>> = BTreeMap::new();
+    for (who, times) in &activity {
+        for t in times {
+            let hour = t.div_euclid(3_600_000);
+            if hour_now - hour < 24 {
+                active_hours
+                    .entry(hour * 3_600_000)
+                    .or_default()
+                    .insert(who);
+            }
+        }
+    }
+    // Traders: how many came back, and what a trade is worth.
+    let mut sizes: Vec<f64> = trade_list.iter().map(|t| t.1).collect();
+    sizes.sort_by(f64::total_cmp);
+    let median = match sizes.len() {
+        0 => 0.0,
+        n if n % 2 == 1 => sizes[n / 2],
+        n => (sizes[n / 2 - 1] + sizes[n / 2]) / 2.0,
+    };
+    let trade_usd: f64 = sizes.iter().sum();
+    let onramps = ramp_states.get("onramp").cloned().unwrap_or_default();
+
     let mut top: Vec<_> = assets.into_iter().collect();
     top.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
     top.truncate(8);
@@ -525,7 +612,7 @@ async fn gather(state: &AppState) -> Result<Value, ApiError> {
         "generatedAtMs": now,
         "users": {"total": total, "signups": signup_days, "methods": methods,
             "withHandle": count(0), "withPin": count(1), "emailUpdates": count(2)},
-        "active": {"d7": active_within(7), "d30": active_within(30), "d90": active_within(90), "all": activity.len()},
+        "active": {"d1": active_within(1), "d7": active_within(7), "d30": active_within(30), "d90": active_within(90), "all": activity.len()},
         "activeByDay": active_days.into_iter().map(|(d, who)| json!([d, who.len()])).collect::<Vec<_>>(),
         "volume": volume.into_iter().map(|((d, chain), (usd, n))| json!({"day":d,"chain":chain,"usd":usd,"count":n})).collect::<Vec<_>>(),
         "topAssets": top_assets,
@@ -539,6 +626,15 @@ async fn gather(state: &AppState) -> Result<Value, ApiError> {
         "links": {"byState": link_states, "ngn": link_ngn},
         "crossChain": cross_chain.into_iter().map(|((chain, st), n)| json!({"chain":chain,"state":st,"count":n})).collect::<Vec<_>>(),
         "recent": recent,
+        "retention": retention,
+        "volumeHours": volume_hours.into_iter().map(|((h, chain), (usd, n))| json!({"hourMs":h,"chain":chain,"usd":usd,"count":n})).collect::<Vec<_>>(),
+        "activeHours": active_hours.into_iter().map(|(h, who)| json!([h, who.len()])).collect::<Vec<_>>(),
+        "traders": {"count": traded.len(), "repeat": trades_by.values().filter(|n| **n > 1).count(),
+            "trades": trade_list.len(), "avgUsd": if sizes.is_empty() { 0.0 } else { trade_usd / sizes.len() as f64 },
+            "medianUsd": median, "biggestUsd": sizes.last().copied().unwrap_or_default()},
+        "moneyIn": {"bankUsd": in_usd, "bankStarted": onramps.values().sum::<u32>(),
+            "bankPaid": onramps.get("completed").copied().unwrap_or_default(),
+            "cryptoUsd": crypto_in, "cryptoDeposits": crypto_deposits},
         "engagement": {"devices": count(3), "notifications": count(4), "emailsSent": count(5),
             "comments": count(6), "priceAlerts": count(7), "friends": count(8)},
     }))
