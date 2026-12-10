@@ -312,6 +312,31 @@ pub(super) async fn metrics(
     Ok(Json(value))
 }
 
+// Accounts from Privy: totals by day and sign-in method, and the newest 100 (held a minute).
+async fn signups(state: &AppState) -> Option<Value> {
+    let AuthMode::Privy { bridge_url, http } = &state.auth else {
+        return None;
+    };
+    let response = http
+        .post(format!("{bridge_url}/internal/owner/users"))
+        .json(&json!({}))
+        .timeout(Duration::from_secs(20))
+        .send()
+        .await
+        .ok()?
+        .error_for_status()
+        .ok()?;
+    response.json::<Value>().await.ok()
+}
+
+// Each person's country, as they picked it in the app (empty until their app sends it).
+async fn countries(pg: &tokio_postgres::Client) -> HashMap<String, String> {
+    pg.query("SELECT user_id, country FROM atlas_user_countries", &[])
+        .await
+        .map(|rows| rows.iter().map(|r| (r.get(0), r.get(1))).collect())
+        .unwrap_or_default()
+}
+
 async fn gather(state: &AppState) -> Result<Value, ApiError> {
     let pg = database().await?;
     let now = now_ms();
@@ -320,21 +345,7 @@ async fn gather(state: &AppState) -> Result<Value, ApiError> {
         async move { pg.query(sql, &[]).await.map_err(unavailable) }
     };
     let catalog = markets::catalog(&state.markets).await.unwrap_or_default();
-    let signups = async {
-        let AuthMode::Privy { bridge_url, http } = &state.auth else {
-            return None;
-        };
-        let response = http
-            .post(format!("{bridge_url}/internal/owner/users"))
-            .json(&json!({}))
-            .timeout(Duration::from_secs(20))
-            .send()
-            .await
-            .ok()?
-            .error_for_status()
-            .ok()?;
-        response.json::<Value>().await.ok()
-    };
+    let signups = signups(state);
     let (trades, receipts, ramps, links, perps, cross, quotes, people, signups) = tokio::join!(
         rows("SELECT user_id, asset_id, side, usdc_units, filled_at_ms FROM atlas_trades"),
         rows("SELECT owner, payload FROM atlas_receipts"),
@@ -648,8 +659,18 @@ async fn gather(state: &AppState) -> Result<Value, ApiError> {
         top_assets.push(json!({"symbol":symbol,"chain":chain,"usd":usd,"count":n}));
     }
 
+    let mut by_country: BTreeMap<String, u64> = BTreeMap::new();
+    for country in countries(&pg).await.into_values() {
+        *by_country.entry(country).or_default() += 1;
+    }
+    let known: u64 = by_country.values().sum();
+    let mut by_country: Vec<(String, u64)> = by_country.into_iter().collect();
+    by_country.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+
     Ok(json!({
         "generatedAtMs": now,
+        "countries": {"people": by_country.into_iter().map(|(c, n)| json!({"country": c, "people": n})).collect::<Vec<_>>(),
+            "unknown": (total as u64).saturating_sub(known)},
         "users": {"total": total, "signups": signup_days, "methods": methods,
             "withHandle": count(0), "withPin": count(1), "emailUpdates": count(2)},
         "active": {"d1": active_within(1), "d7": active_within(7), "d30": active_within(30), "d90": active_within(90), "all": activity.len()},
@@ -730,7 +751,7 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
         let pg = pg.clone();
         async move { pg.query(sql, &[]).await.map_err(unavailable) }
     };
-    let (names, trades, receipts, ramps, perps) = tokio::join!(
+    let (names, trades, receipts, ramps, perps, joined, country_of) = tokio::join!(
         rows(
             "SELECT e.user_id, h.handle, e.email FROM atlas_email_contacts e LEFT JOIN atlas_handles h USING (user_id)
              UNION SELECT h.user_id, h.handle, NULL FROM atlas_handles h
@@ -740,6 +761,8 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
         rows("SELECT owner, payload FROM atlas_receipts"),
         rows("SELECT owner, payload FROM atlas_daya_ramps"),
         rows("SELECT owner, payload, expires_at_ms FROM atlas_perp_intents"),
+        signups(state),
+        countries(&pg),
     );
     let (names, trades, receipts, ramps, perps) = (names?, trades?, receipts?, ramps?, perps?);
     let parse = |raw: String| serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
@@ -865,13 +888,39 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
         );
     }
 
-    // Each person's name: @handle and email where known, else a short id.
+    // New accounts, from Privy: who signed up and how.
     let mut who: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    let mut signed_up = 0;
+    for user in joined
+        .as_ref()
+        .and_then(|j| j["recent"].as_array())
+        .into_iter()
+        .flatten()
+    {
+        let (Some(id), Some(at)) = (user["id"].as_str(), user["atMs"].as_i64()) else {
+            continue;
+        };
+        if now_ms() - at < DAY_MS {
+            signed_up += 1;
+        }
+        let how = match user["login"].as_str() {
+            Some("google") => "Created an account with Google",
+            Some("email") => "Created an account with email",
+            _ => "Created an account",
+        };
+        event(id, at, "signup", how.to_owned(), 0.0, "new", "");
+        if let Some(email) = user["email"].as_str() {
+            who.insert(id.to_owned(), (None, Some(email.to_owned())));
+        }
+    }
+
+    // Each person's name: @handle and email where known, else a short id; and their country.
     for row in &names {
         who.insert(row.get(0), (row.get(1), row.get(2)));
     }
     let person = |id: &str| {
         let (handle, email) = who.get(id).cloned().unwrap_or_default();
+        let country = country_of.get(id).cloned();
         let tail: String = id
             .chars()
             .rev()
@@ -880,7 +929,7 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
             .into_iter()
             .rev()
             .collect();
-        json!({"id": format!("…{tail}"), "handle": handle, "email": email})
+        json!({"id": format!("…{tail}"), "handle": handle, "email": email, "country": country})
     };
     events.sort_by_key(|e| -e["atMs"].as_i64().unwrap_or_default());
     events.truncate(100);
@@ -901,7 +950,9 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
             "bankIn": m.bank_in, "bankOut": m.bank_out, "sent": m.sent, "perps": m.perps,
             "actions": m.actions, "firstMs": m.first_ms, "lastMs": m.last_ms}))
         .collect();
-    Ok(json!({"generatedAtMs": now_ms(), "events": events, "people": people}))
+    Ok(
+        json!({"generatedAtMs": now_ms(), "events": events, "people": people, "signedUpToday": signed_up}),
+    )
 }
 
 #[cfg(test)]

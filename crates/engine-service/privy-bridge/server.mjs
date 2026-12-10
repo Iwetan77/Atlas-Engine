@@ -67,18 +67,23 @@ async function ensureReceivingWallet(userId, chainType) {
 
 let signupsHeld=null;
 async function signupCounts(){
-  if(signupsHeld&&Date.now()-signupsHeld.at<300000)return signupsHeld.value;
-  const days=new Map(),methods={};let total=0;
+  if(signupsHeld&&Date.now()-signupsHeld.at<60000)return signupsHeld.value;
+  const days=new Map(),methods={},recent=[];let total=0;
   for await(const user of privy.users().list()){
     if(user.is_guest)continue;
     total++;
     const day=new Date(user.created_at*1000).toISOString().slice(0,10);
     days.set(day,(days.get(day)??0)+1);
-    const login=user.linked_accounts.find((a)=>a.type==='google_oauth')?'google':user.linked_accounts.some((a)=>a.type==='email')?'email':'other';
+    const google=user.linked_accounts.find((a)=>a.type==='google_oauth');
+    const email=user.linked_accounts.find((a)=>a.type==='email');
+    const login=google?'google':email?'email':'other';
     methods[login]=(methods[login]??0)+1;
+    // HQ's Live shows each new account: who, when and how they signed in.
+    recent.push({id:user.id,atMs:user.created_at*1000,email:google?.email??email?.address??null,login});
     if(total>=50000)break;
   }
-  const value={total,signups:[...days].sort(([a],[b])=>a.localeCompare(b)),methods};
+  recent.sort((a,b)=>b.atMs-a.atMs);
+  const value={total,signups:[...days].sort(([a],[b])=>a.localeCompare(b)),methods,recent:recent.slice(0,100)};
   signupsHeld={at:Date.now(),value};
   return value;
 }
