@@ -320,6 +320,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .route("/v1/owner/session", post(owner::sign_in))
         .route("/v1/owner/session/end", post(owner::sign_out))
+        .route("/v1/owner/live", get(owner::live))
         .route("/v1/owner/metrics", get(owner::metrics))
         .route("/v1/predictions/markets", get(predictions::markets))
         .route("/v1/predictions/feed", get(predictions::feed))

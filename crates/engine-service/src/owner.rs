@@ -640,6 +640,230 @@ async fn gather(state: &AppState) -> Result<Value, ApiError> {
     }))
 }
 
+// GET /v1/owner/live: the latest things people did, newest first, and everyone ranked by the money
+// they've moved (for rewards). Names are each person's @handle and email. Held 10 seconds.
+pub(super) async fn live(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    owner_only(&headers)?;
+    static HELD: LazyLock<Mutex<Option<(Instant, Value)>>> = LazyLock::new(Default::default);
+    if let Some((at, value)) = HELD.lock().ok().and_then(|h| h.clone()) {
+        if at.elapsed() < Duration::from_secs(10) {
+            return Ok(Json(value));
+        }
+    }
+    let value = gather_live(&state).await?;
+    if let Ok(mut held) = HELD.lock() {
+        *held = Some((Instant::now(), value.clone()));
+    }
+    Ok(Json(value))
+}
+
+#[derive(Default)]
+struct Mover {
+    traded: f64,
+    deposited: f64,
+    bank_in: f64,
+    bank_out: f64,
+    sent: f64,
+    perps: f64,
+    actions: u32,
+    first_ms: i64,
+    last_ms: i64,
+}
+impl Mover {
+    fn saw(&mut self, at: i64) {
+        self.actions += 1;
+        self.first_ms = if self.first_ms == 0 {
+            at
+        } else {
+            self.first_ms.min(at)
+        };
+        self.last_ms = self.last_ms.max(at);
+    }
+}
+
+async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
+    let pg = database().await?;
+    let rows = |sql: &'static str| {
+        let pg = pg.clone();
+        async move { pg.query(sql, &[]).await.map_err(unavailable) }
+    };
+    let (names, trades, receipts, ramps, perps) = tokio::join!(
+        rows(
+            "SELECT e.user_id, h.handle, e.email FROM atlas_email_contacts e LEFT JOIN atlas_handles h USING (user_id)
+             UNION SELECT h.user_id, h.handle, NULL FROM atlas_handles h
+               WHERE NOT EXISTS (SELECT 1 FROM atlas_email_contacts e WHERE e.user_id = h.user_id)"
+        ),
+        rows("SELECT user_id, asset_id, side, usdc_units, filled_at_ms FROM atlas_trades ORDER BY filled_at_ms DESC"),
+        rows("SELECT owner, payload FROM atlas_receipts"),
+        rows("SELECT owner, payload FROM atlas_daya_ramps"),
+        rows("SELECT owner, payload, expires_at_ms FROM atlas_perp_intents"),
+    );
+    let (names, trades, receipts, ramps, perps) = (names?, trades?, receipts?, ramps?, perps?);
+    let parse = |raw: String| serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
+    let catalog = markets::catalog(&state.markets).await.unwrap_or_default();
+
+    let mut movers: HashMap<String, Mover> = HashMap::new();
+    let mut events: Vec<Value> = Vec::new();
+    let mut event =
+        |who: &str, at: i64, kind: &str, title: String, usd: f64, state_name: &str, chain: &str| {
+            events.push(
+                json!({"who": who, "atMs": at, "kind": kind, "title": title, "usd": usd,
+            "state": state_name, "chain": chain}),
+            );
+        };
+
+    let mut chains_of: HashMap<String, (String, String)> = HashMap::new();
+    for row in &trades {
+        let (user, asset_id, side): (String, String, String) = (row.get(0), row.get(1), row.get(2));
+        let usd = row.get::<_, String>(3).parse::<f64>().unwrap_or_default() / 1_000_000.0;
+        let at: i64 = row.get(4);
+        if !chains_of.contains_key(&asset_id) {
+            let found = chain_of(state, &catalog, &asset_id).await;
+            chains_of.insert(asset_id.clone(), found);
+        }
+        let (chain, symbol) = &chains_of[&asset_id];
+        let mover = movers.entry(user.clone()).or_default();
+        mover.traded += usd;
+        mover.saw(at);
+        let verb = if side.eq_ignore_ascii_case("sell") {
+            "Sold"
+        } else {
+            "Bought"
+        };
+        event(
+            &user,
+            at,
+            "trade",
+            format!("{verb} {symbol}"),
+            usd,
+            "filled",
+            chain_key(chain),
+        );
+    }
+
+    // Bank deposits and cash-outs: the ramp's own state (receipts aren't updated when Daya finishes).
+    let ramp_status: HashMap<(String, String), String> = ramps
+        .iter()
+        .map(|row| {
+            let p = parse(row.get(1));
+            let amount = p["usdc_units"].to_string().trim_matches('"').to_owned();
+            (
+                (row.get::<_, String>(0), amount),
+                p["status"].as_str().unwrap_or("waiting").to_owned(),
+            )
+        })
+        .collect();
+    for row in &receipts {
+        let owner: String = row.get(0);
+        let p = parse(row.get(1));
+        let Some(at) = as_ms(&p["createdAtUnixMs"]) else {
+            continue;
+        };
+        let kind = p["kind"].as_str().unwrap_or("");
+        // Trades come from the trades themselves.
+        if matches!(kind, "buy" | "sell" | "") {
+            continue;
+        }
+        let amount = p["usdcUnits"].to_string().trim_matches('"').to_owned();
+        let state_name = match ramp_status.get(&(owner.clone(), amount)) {
+            Some(status) if matches!(kind, "onramp" | "offramp") => status.clone(),
+            _ => p["state"].as_str().unwrap_or("").to_owned(),
+        };
+        let usd = units(&p["usdcUnits"]);
+        let done = matches!(state_name.as_str(), "filled" | "completed" | "claimed");
+        let mover = movers.entry(owner.clone()).or_default();
+        mover.saw(at);
+        match kind {
+            "deposit" if done => mover.deposited += usd,
+            "onramp" if done => mover.bank_in += usd,
+            "offramp" if done => mover.bank_out += usd,
+            // Sends and links count unless they failed: their receipts don't always come back.
+            "withdraw" | "cashlink"
+                if !matches!(state_name.as_str(), "failed" | "expired" | "refunded") =>
+            {
+                mover.sent += usd
+            }
+            _ => {}
+        }
+        let title = p["title"].as_str().unwrap_or(kind).to_owned();
+        event(&owner, at, kind, title, usd, &state_name, "");
+    }
+    for row in &perps {
+        let owner: String = row.get(0);
+        let p = parse(row.get(1));
+        let at: i64 = row.get(2);
+        let state_name = p["status"]["state"]
+            .as_str()
+            .unwrap_or("pending")
+            .to_owned();
+        let notional = ["size", "price"]
+            .iter()
+            .map(|k| {
+                p["quote"][k]
+                    .as_str()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or_default()
+            })
+            .product::<f64>();
+        let mover = movers.entry(owner.clone()).or_default();
+        mover.saw(at);
+        if state_name == "filled" {
+            mover.perps += notional;
+        }
+        let market = p["quote"]["market"].as_str().unwrap_or("perps").to_owned();
+        event(
+            &owner,
+            at,
+            "perps",
+            format!("Perps {market}"),
+            notional,
+            &state_name,
+            "hyperliquid",
+        );
+    }
+
+    // Each person's name: @handle and email where known, else a short id.
+    let mut who: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
+    for row in &names {
+        who.insert(row.get(0), (row.get(1), row.get(2)));
+    }
+    let person = |id: &str| {
+        let (handle, email) = who.get(id).cloned().unwrap_or_default();
+        let tail: String = id
+            .chars()
+            .rev()
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        json!({"id": format!("…{tail}"), "handle": handle, "email": email})
+    };
+    events.sort_by_key(|e| -e["atMs"].as_i64().unwrap_or_default());
+    events.truncate(100);
+    for e in &mut events {
+        let id = e["who"].as_str().unwrap_or("").to_owned();
+        e["who"] = person(&id);
+    }
+    let mut ranked: Vec<(String, Mover)> = movers.into_iter().collect();
+    let moved = |m: &Mover| m.traded + m.deposited + m.bank_in + m.bank_out + m.sent + m.perps;
+    ranked.sort_by(|a, b| {
+        moved(&b.1)
+            .total_cmp(&moved(&a.1))
+            .then(b.1.actions.cmp(&a.1.actions))
+    });
+    let people: Vec<Value> = ranked
+        .iter()
+        .map(|(id, m)| json!({"who": person(id), "moved": moved(m), "traded": m.traded, "deposited": m.deposited,
+            "bankIn": m.bank_in, "bankOut": m.bank_out, "sent": m.sent, "perps": m.perps,
+            "actions": m.actions, "firstMs": m.first_ms, "lastMs": m.last_ms}))
+        .collect();
+    Ok(json!({"generatedAtMs": now_ms(), "events": events, "people": people}))
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
