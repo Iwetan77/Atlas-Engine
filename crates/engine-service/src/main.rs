@@ -16,6 +16,7 @@ mod hl;
 mod markets;
 mod near_intents;
 mod notifications;
+mod owner;
 mod payouts;
 mod pending;
 mod pin;
@@ -317,6 +318,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/v1/withdrawals/quote/{quote_id}/execute",
             post(near_intents::withdraw_execute),
         )
+        .route("/v1/owner/session", post(owner::sign_in))
+        .route("/v1/owner/session/end", post(owner::sign_out))
+        .route("/v1/owner/metrics", get(owner::metrics))
         .route("/v1/predictions/markets", get(predictions::markets))
         .route("/v1/predictions/feed", get(predictions::feed))
         .route("/v1/predictions/markets/{id}", get(predictions::market))
