@@ -60,10 +60,28 @@ pub(super) async fn sign_in(
     headers: HeaderMap,
     Json(body): Json<SignIn>,
 ) -> Result<Json<Value>, ApiError> {
+    check_password(&headers, body.password).await?;
+    let token = {
+        use rand::RngCore;
+        let mut bytes = [0u8; 32];
+        rand::rngs::OsRng.fill_bytes(&mut bytes);
+        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    let mut sessions = SESSIONS.lock().map_err(unavailable)?;
+    sessions.retain(|_, at| at.elapsed() < SESSION);
+    sessions.insert(token.clone(), Instant::now());
+    Ok(Json(
+        json!({"token": token, "expiresInSeconds": SESSION.as_secs()}),
+    ))
+}
+
+// The password, checked with the same limits as signing in: 5 misses from one address and 20 in
+// all per 15 minutes, each miss slowed by a second.
+async fn check_password(headers: &HeaderMap, password: String) -> Result<(), ApiError> {
     let Some(hash) = password_hash() else {
         return Err(hidden());
     };
-    let from = address(&headers);
+    let from = address(headers);
     {
         let mut misses = MISSES.lock().map_err(unavailable)?;
         misses.retain(|(at, _)| at.elapsed() < TRY_WINDOW);
@@ -76,7 +94,6 @@ pub(super) async fn sign_in(
             ));
         }
     }
-    let password = body.password;
     let right = tokio::task::spawn_blocking(move || matches(&hash, &password))
         .await
         .unwrap_or(false);
@@ -88,17 +105,40 @@ pub(super) async fn sign_in(
         tokio::time::sleep(Duration::from_secs(1)).await;
         return Err((StatusCode::UNAUTHORIZED, "Wrong password".into()));
     }
-    let token = {
-        use rand::RngCore;
-        let mut bytes = [0u8; 32];
-        rand::rngs::OsRng.fill_bytes(&mut bytes);
-        bytes.iter().map(|b| format!("{b:02x}")).collect::<String>()
-    };
-    let mut sessions = SESSIONS.lock().map_err(unavailable)?;
-    sessions.retain(|_, at| at.elapsed() < SESSION);
-    sessions.insert(token.clone(), Instant::now());
+    Ok(())
+}
+
+// GET /v1/owner/pause: whether Atlas is paused, and since when.
+pub(super) async fn pause_state(headers: HeaderMap) -> Result<Json<Value>, ApiError> {
+    owner_only(&headers)?;
     Ok(Json(
-        json!({"token": token, "expiresInSeconds": SESSION.as_secs()}),
+        json!({"paused": pause::paused(), "sinceMs": pause::since_ms()}),
+    ))
+}
+
+#[derive(Deserialize)]
+pub(super) struct PauseSwitch {
+    paused: bool,
+    password: String,
+}
+
+// POST /v1/owner/pause {paused, password}: pauses or resumes every Atlas service. Needs a signed-in
+// HQ session and the password typed again, so a session left open can't flip it alone.
+pub(super) async fn pause_switch(
+    headers: HeaderMap,
+    Json(body): Json<PauseSwitch>,
+) -> Result<Json<Value>, ApiError> {
+    owner_only(&headers)?;
+    check_password(&headers, body.password).await?;
+    pause::set(body.paused, now_ms())
+        .await
+        .map_err(unavailable)?;
+    eprintln!(
+        "HQ {} Atlas",
+        if body.paused { "paused" } else { "resumed" }
+    );
+    Ok(Json(
+        json!({"paused": pause::paused(), "sinceMs": pause::since_ms()}),
     ))
 }
 

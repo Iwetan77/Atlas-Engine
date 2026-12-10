@@ -17,6 +17,7 @@ mod markets;
 mod near_intents;
 mod notifications;
 mod owner;
+mod pause;
 mod payouts;
 mod pending;
 mod pin;
@@ -121,6 +122,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     std::sync::LazyLock::force(&STARTED);
+    pause::load().await?;
     let notifications = notifications::NotificationState::new().await?;
     let push = push::PushState::new(notifications.pg.clone()).await?;
     let asset_shares = asset_share::ShareState::new(notifications.pg.clone()).await?;
@@ -324,6 +326,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/owner/session/end", post(owner::sign_out))
         .route("/v1/owner/live", get(owner::live))
         .route("/v1/owner/metrics", get(owner::metrics))
+        .route(
+            "/v1/owner/pause",
+            get(owner::pause_state).post(owner::pause_switch),
+        )
         .route("/v1/predictions/markets", get(predictions::markets))
         .route("/v1/predictions/feed", get(predictions::feed))
         .route("/v1/predictions/markets/{id}", get(predictions::market))
@@ -363,6 +369,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             pin::plan_gate,
         ))
         .layer(axum::middleware::from_fn(pockets::client_gate))
+        .layer(axum::middleware::from_fn(pause::gate))
         .with_state(state);
     if let Some(cors) = configured_cors()? {
         app = app.layer(cors);
@@ -510,6 +517,7 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "ok": !database_down,
         "database": database,
         "commit": env::var("RENDER_GIT_COMMIT").unwrap_or_else(|_| "unknown".into()),
+        "paused": pause::paused(),
         "startedAtUnixMs": started,
         "memoryMb": mem.as_ref().map(|m| m.total),
         "memory": mem.map(|m| serde_json::json!({
