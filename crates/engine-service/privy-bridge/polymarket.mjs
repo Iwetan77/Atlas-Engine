@@ -104,30 +104,57 @@ export function marketView(m){
 // price question's ladder, a match's results). A topic chip (`topic`, Polymarket's own tag: "soccer"
 // is football, not the NFL) or no search at all: today's busiest events, ranked for the user's
 // country like For you, shared by everyone in a region for a minute.
-const topicLists=new Map();
+// Lists are served like For you: a copy under a minute old as it is; an older one (up to 15 minutes) at
+// once while one refresh runs behind it; people asking for the same list at once share one request.
+// Polymarket's lists are megabytes, and reading them is most of the bridge's work: opening Predictions
+// used to read several at once, and Football waited behind them for half a minute (2026-12-11).
+const topicLists=new Map(),topicLoading=new Map(),searches=new Map(),searching=new Map();
+export function shared(held,loading,key,load,{fresh=60000,stale=15*60000}={}){
+ const kept=held.get(key),age=kept?Date.now()-kept.at:Infinity;
+ if(age<fresh)return Promise.resolve(kept.value);
+ if(!loading.has(key))loading.set(key,load().then(value=>{if(held.size>200)held.clear();held.set(key,{at:Date.now(),value});return value;})
+  .finally(()=>loading.delete(key)));
+ const running=loading.get(key);
+ if(age<stale){running.catch(()=>{});return Promise.resolve(kept.value);}
+ return running;
+}
 export async function markets({q='',offset=0,topic='',country=null}={}){
  if(q.length>100||!Number.isInteger(offset)||offset<0||offset>2000||!/^[a-z0-9-]{0,40}$/.test(topic))throw new Error('Invalid search');
  const view=e=>{try{return eventView(e,topicOf(e));}catch{return null;}};
- if(q.trim()){
-  const search=await request('gamma','/public-search?q='+encodeURIComponent(q.trim())+'&limit_per_type=20&search_profiles=false');
-  const raw=search?.events?.flatMap(e=>e.markets??[])??[];
-  for(const m of raw)if(m.conditionId)knownMarkets.set(m.conditionId,String(m.id));
-  return {markets:raw.map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable),
-   events:(search?.events??[]).map(view).filter(Boolean),nextOffset:null};
+ const words=q.trim().replace(/\s+/g,' ').toLowerCase();
+ if(words){
+  // A search is kept a minute; it isn't served older than that (new markets should turn up).
+  return shared(searches,searching,words,async()=>{
+   const search=await request('gamma','/public-search?q='+encodeURIComponent(words)+'&limit_per_type=20&search_profiles=false');
+   const raw=search?.events?.flatMap(e=>e.markets??[])??[];
+   for(const m of raw)if(m.conditionId)knownMarkets.set(m.conditionId,String(m.id));
+   return {markets:raw.map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable),
+    events:(search?.events??[]).map(view).filter(Boolean),nextOffset:null};
+  },{stale:0});
  }
- const key=topic+'|'+region(country)+'|'+(country??'')+'|'+offset,held=topicLists.get(key);
- if(held&&Date.now()-held.at<60000)return held.value;
+ const key=topic+'|'+region(country)+'|'+(country??'')+'|'+offset;
+ return shared(topicLists,topicLoading,key,()=>topicList(topic,offset,country));
+}
+async function topicList(topic,offset,country){
  const [raw,found]=await Promise.all([
   topic?[]:request('gamma','/markets?closed=false&active=true&limit=30&order=volume24hr&ascending=false&offset='+offset),
   request('gamma','/events?closed=false&active=true&order=volume24hr&ascending=false&limit=30&offset='+offset+(topic?'&tag_slug='+topic:''))
    .catch(e=>{if(topic)throw e;return [];})]);
  for(const m of raw)if(m.conditionId)knownMarkets.set(m.conditionId,String(m.id));
  const events=rank(Array.isArray(found)?found:[],country).map(({event,topic:t})=>{try{return eventView(event,t);}catch{return null;}}).filter(Boolean);
- const value={markets:raw.map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable),events,
+ return {markets:raw.map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable),events,
   nextOffset:!topic&&raw.length===30?offset+30:null};
- if(topicLists.size>200)topicLists.clear();
- topicLists.set(key,{at:Date.now(),value});
- return value;
+}
+// Someone opened Predictions: the first topic chips (the app's Football and Crypto) are read for their
+// country once For you is ready, one at a time, so tapping one shows its list at once.
+export const WARM_TOPICS=['soccer','crypto'];
+const warming=new Set();
+function warmTopics(country){
+ const key=country??'';
+ if(warming.has(key))return;
+ warming.add(key);
+ WARM_TOPICS.reduce((done,topic)=>done.then(()=>markets({topic,country}).catch(()=>{})),Promise.resolve())
+  .finally(()=>warming.delete(key));
 }
 // "For you": open events ranked for the user's country (prediction-feed.mjs). Today's busiest events
 // worldwide plus the region's own topics, each event with its tradeable markets: a match's win, draw
@@ -150,8 +177,8 @@ export function eventView(e,topic){
 const refreshing=new Map();
 export async function feed({country=null}={}){
  const where=region(country),held=feeds.get(where),age=held?Date.now()-held.at:Infinity;
- if(age<60000)return held.value;
- if(!refreshing.has(where))refreshing.set(where,buildFeed(where,country).finally(()=>refreshing.delete(where)));
+ if(age<60000){warmTopics(country);return held.value;}
+ if(!refreshing.has(where))refreshing.set(where,buildFeed(where,country).finally(()=>{refreshing.delete(where);warmTopics(country);}));
  const fresh=refreshing.get(where);
  if(age<15*60000){fresh.catch(()=>{});return held.value;}
  return fresh;
