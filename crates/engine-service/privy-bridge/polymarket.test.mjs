@@ -333,3 +333,30 @@ test('a market page gets its event\'s other options, likeliest first',async()=>{
   assert.equal(await eventOf('../x'),null);
  }finally{globalThis.fetch=saved;}
 });
+
+test('lists are shared: one request for everyone asking at once, a recent copy at once, an older one while it refreshes', async () => {
+  const {shared} = await import('./polymarket.mjs');
+  const held = new Map(), loading = new Map();
+  let calls = 0, release;
+  const load = () => { calls++; return new Promise((done) => { release = done; }); };
+  const a = shared(held, loading, 'soccer', load), b = shared(held, loading, 'soccer', load);
+  release('list 1');
+  assert.deepEqual(await Promise.all([a, b]), ['list 1', 'list 1']);
+  assert.equal(calls, 1);
+  assert.equal(await shared(held, loading, 'soccer', load), 'list 1');
+  assert.equal(calls, 1);
+  // Two minutes old: shown at once, refreshed behind it.
+  held.get('soccer').at -= 120_000;
+  assert.equal(await shared(held, loading, 'soccer', load), 'list 1');
+  assert.equal(calls, 2);
+  release('list 2'); await new Promise((r) => setImmediate(r));
+  assert.equal(await shared(held, loading, 'soccer', load), 'list 2');
+  // Too old to show (or a search, which is never shown stale): the caller waits for the new one.
+  held.get('soccer').at -= 20 * 60_000;
+  const c = shared(held, loading, 'soccer', load);
+  release('list 3');
+  assert.equal(await c, 'list 3');
+  const s = shared(held, loading, 'q', () => Promise.reject(new Error('Polymarket down')), {stale: 0});
+  await assert.rejects(s, /Polymarket down/);
+  assert.equal(loading.size, 0);
+});
