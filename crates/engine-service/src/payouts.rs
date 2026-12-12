@@ -224,6 +224,11 @@ const COUNTRIES: &[Country] = &[
         name: "Japan",
         currency: "JPY",
     },
+    Country {
+        code: "GB",
+        name: "United Kingdom",
+        currency: "GBP",
+    },
 ];
 
 fn country(code: &str) -> Option<&'static Country> {
@@ -335,6 +340,13 @@ pub(super) async fn quote(
         .filter(|_| place.code != "NG" || handle.is_some())
         .ok_or_else(|| bad("Nigeria pays out to a bank"))?;
     let (address, handle) = match handle {
+        // Someone on Atlas couldn't move this coin on from their wallet (Celo won't take it for fees).
+        Some(_) if coin.on_uniswap() => {
+            return Err(bad(&format!(
+                "For someone on Atlas in {}, use Send.",
+                place.name
+            )))
+        }
         Some(handle) => {
             let (id, handle, evm) = state.social.handle_wallet(handle).await?.ok_or((
                 StatusCode::NOT_FOUND,
@@ -364,9 +376,9 @@ pub(super) async fn quote(
     let currency = req.display_currency.clone();
     markets::checked_currency(&currency)?;
     let rate = app_balance::fx_rate(&currency).await?;
-    // Micros of the local currency → the coin's 18 decimals.
+    // Micros of the local currency → the coin's decimals.
     let want = markets::parse_micros(&req.amount.amount)?
-        .checked_mul(1_000_000_000_000)
+        .checked_mul(10u128.pow(coin.decimals.saturating_sub(6)))
         .filter(|w| *w > 0)
         .ok_or_else(|| bad("Enter an amount"))?;
     let mento = MENTO.as_ref().ok_or_else(|| not_now(place))?;
@@ -428,19 +440,24 @@ pub(super) async fn quote(
         "country": place.code,
         "address": address,
         "handle": handle,
-        "receive": {"amount": markets::format_units(want / 1_000_000_000_000, 6), "currency": place.currency},
+        "receive": {"amount": markets::format_units(micros(&coin, want), 6), "currency": place.currency},
         "coin": coin.symbol,
         "fee": money(fee, &currency, rate),
         "send": money(send, &currency, rate),
-        "rate": rate_text(place.currency, want, usdc),
+        "rate": rate_text(place.currency, micros(&coin, want), usdc),
         "eta": "About a minute",
         "expiresAtUnixMs": expires,
     })))
 }
 
-// "1 USD = 129.10 KES", from what the swap pays for the USDC it gets.
-fn rate_text(currency: &str, want: u128, usdc: u128) -> String {
-    let per_dollar = want / 1_000_000_000_000 * 1_000_000 / usdc.max(1);
+// A coin amount in micros of its currency (coins have 18 decimals, or 6).
+fn micros(coin: &Coin, units: u128) -> u128 {
+    units / 10u128.pow(coin.decimals.saturating_sub(6))
+}
+
+// "1 USD = 129.10 KES", from what the swap pays (in micros) for the USDC it gets.
+fn rate_text(currency: &str, micros: u128, usdc: u128) -> String {
+    let per_dollar = micros * 1_000_000 / usdc.max(1);
     format!(
         "1 USD = {} {currency}",
         markets::format_units(per_dollar, 6)
@@ -489,7 +506,7 @@ pub(super) async fn execute(
         quote.moved.clone(),
     )
     .await?;
-    let get = markets::format_units(quote.want / 1_000_000_000_000, 6);
+    let get = markets::format_units(micros(&quote.coin, quote.want), 6);
     let summary = vec![
         json!({"label":"To","value":quote.handle.clone().unwrap_or_else(|| near_intents::short_address(&quote.address))}),
         json!({"label":"Country","value":place.name}),
@@ -547,7 +564,7 @@ mod tests {
         assert_eq!(money_text("1000000"), "1,000,000.00");
         // 1,291 KES for 10 USDC.
         assert_eq!(
-            rate_text("KES", 1_291 * 10u128.pow(18), 10_000_000),
+            rate_text("KES", 1_291 * 1_000_000, 10_000_000),
             "1 USD = 129.10 KES"
         );
     }

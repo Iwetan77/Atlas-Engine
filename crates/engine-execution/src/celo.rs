@@ -97,7 +97,7 @@ pub fn assets() -> Vec<Asset> {
         symbol: c.symbol,
         currency: c.currency,
         token: c.token,
-        decimals: 18,
+        decimals: c.decimals,
         fee_currency: c.token,
         factory: c.factory,
     }));

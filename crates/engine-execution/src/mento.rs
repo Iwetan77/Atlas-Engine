@@ -27,6 +27,14 @@ pub struct Coin {
     pub symbol: &'static str,
     pub token: &'static str,
     pub factory: &'static str,
+    pub decimals: u32,
+}
+
+impl Coin {
+    /// Swapped on Uniswap (USDC → USDT → coin) instead of through Mento.
+    pub fn on_uniswap(&self) -> bool {
+        self.factory == UNI_ROUTER
+    }
 }
 
 pub const COINS: &[Coin] = &[
@@ -35,60 +43,70 @@ pub const COINS: &[Coin] = &[
         symbol: "KESm",
         token: "0x456a3d042c0dbd3db53d5489e98dfb038553b0d0",
         factory: ORACLE_FACTORY,
+        decimals: 18,
     },
     Coin {
         currency: "GHS",
         symbol: "GHSm",
         token: "0xfaea5f3404bba20d3cc2f8c4b0a888f55a3c7313",
         factory: ORACLE_FACTORY,
+        decimals: 18,
     },
     Coin {
         currency: "ZAR",
         symbol: "ZARm",
         token: "0x4c35853a3b4e647fd266f4de678dcc8fec410bf6",
         factory: ORACLE_FACTORY,
+        decimals: 18,
     },
     Coin {
         currency: "XOF",
         symbol: "XOFm",
         token: "0x73f93dcc49cb8a239e2032663e9475dd5ef29a08",
         factory: ORACLE_FACTORY,
+        decimals: 18,
     },
     Coin {
         currency: "NGN",
         symbol: "NGNm",
         token: "0xe2702bd97ee33c88c8f6f92da3b733608aa76f71",
         factory: ORACLE_FACTORY,
+        decimals: 18,
     },
     Coin {
         currency: "PHP",
         symbol: "PHPm",
         token: "0x105d4a9306d2e55a71d2eb95b81553ae1dc20d7b",
         factory: ORACLE_FACTORY,
+        decimals: 18,
     },
     Coin {
         currency: "BRL",
         symbol: "BRLm",
         token: "0xe8537a3d056da446677b9e9d6c5db704eaab4787",
         factory: ORACLE_FACTORY,
+        decimals: 18,
     },
     Coin {
         currency: "COP",
         symbol: "COPm",
         token: "0x8a567e2ae79ca692bd748ab832081c45de4041ea",
         factory: ORACLE_FACTORY,
+        decimals: 18,
     },
     Coin {
         currency: "AUD",
         symbol: "AUDm",
         token: "0x7175504c455076f15c04a2f90a8e352281f492f9",
         factory: ORACLE_FACTORY,
+        decimals: 18,
     },
     Coin {
         currency: "CAD",
         symbol: "CADm",
         token: "0xff4ab19391af240c311c54200a492233052b6325",
         factory: ORACLE_FACTORY,
+        decimals: 18,
     },
     // Pools checked on Celo 2026-12-12: about 43k EURm, 24k CHFm and 4.2M JPYm against USDm. GBPm's
     // pool held no GBPm, so pounds aren't offered.
@@ -97,23 +115,66 @@ pub const COINS: &[Coin] = &[
         symbol: "EURm",
         token: "0xd8763cba276a3738e6de85b4b3bf5fded6d6ca73",
         factory: POOL_FACTORY,
+        decimals: 18,
     },
     Coin {
         currency: "CHF",
         symbol: "CHFm",
         token: "0xb55a79f398e759e43c95b979163f30ec87ee131d",
         factory: POOL_FACTORY,
+        decimals: 18,
     },
     Coin {
         currency: "JPY",
         symbol: "JPYm",
         token: "0xc45ecf20f3cd864b32d9794d6f76814ae8892e20",
         factory: POOL_FACTORY,
+        decimals: 18,
+    },
+];
+
+// Uniswap v3 on Celo (checked on chain 2026-12-12: the router's factory is 0xafe2…, and a USDC/USDT
+// pool at 0.01% holds about 100k of each).
+pub const UNI_ROUTER: &str = "0x5615cdab10dc425a742d643d949a7f474c01abc4";
+const UNI_QUOTER: &str = "0x82825d0554fa07f7fc52ab63c961f330fdefa8e8";
+const CELO_USDT: &str = "0x48065fbbe25f71c9282ddf5e1cd6d6a887483d5e";
+const UNI_FEE: u32 = 100;
+
+/// Coins other issuers make, paid out through Uniswap. Only to a wallet: Celo doesn't take them for
+/// fees, so an Atlas wallet couldn't move them on (someone on Atlas is paid with Send).
+pub const OTHER_COINS: &[Coin] = &[
+    // VNX's pound. Its USDT pool held about 11k VGBP and 10k USDT on 2026-12-12.
+    Coin {
+        currency: "GBP",
+        symbol: "VGBP",
+        token: "0x7ae4265ecfc1f31bc0e112dfcfe3d78e01f4bb7f",
+        factory: UNI_ROUTER,
+        decimals: 18,
     },
 ];
 
 pub fn coin(currency: &str) -> Option<Coin> {
-    COINS.iter().copied().find(|c| c.currency == currency)
+    COINS
+        .iter()
+        .chain(OTHER_COINS)
+        .copied()
+        .find(|c| c.currency == currency)
+}
+
+// USDC → USDT → coin, as Uniswap packs a path: token, fee, token, fee, token.
+fn uniswap_path(coin: &Coin) -> String {
+    let fee = format!("{UNI_FEE:06x}");
+    [CELO_USDC, CELO_USDT, coin.token]
+        .iter()
+        .map(|t| t.trim_start_matches("0x").to_ascii_lowercase())
+        .collect::<Vec<_>>()
+        .join(&fee)
+}
+
+// A dynamic `bytes` value: its length, then the bytes padded to a whole word.
+fn bytes_word(hex: &str) -> String {
+    let padded = hex.len().div_ceil(64) * 64;
+    format!("{}{hex:0<padded$}", word((hex.len() / 2) as u128))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -174,6 +235,25 @@ pub fn swap_calls(
     recipient: &str,
     deadline: u64,
 ) -> [(String, String); 2] {
+    if coin.on_uniswap() {
+        let approve = format!("0x095ea7b3{}{}", word_address(UNI_ROUTER), word(usdc_in));
+        // exactInput((path, recipient, amountIn, amountOutMinimum)): checked against viem's encoding
+        // and simulated on Celo (10 USDC → 7.47 VGBP to the recipient).
+        let swap = format!(
+            "0xb858183f{}{}{}{}{}{}",
+            word(32),
+            word(4 * 32),
+            word_address(recipient),
+            word(usdc_in),
+            word(min_out),
+            bytes_word(&uniswap_path(coin)),
+        );
+        let _ = deadline;
+        return [
+            (CELO_USDC.to_string(), approve),
+            (UNI_ROUTER.to_string(), swap),
+        ];
+    }
     let approve = format!("0x095ea7b3{}{}", word_address(ROUTER), word(usdc_in));
     // swapExactTokensForTokens(amountIn, amountOutMin, (from,to,factory)[], to, deadline)
     let swap = format!(
@@ -210,6 +290,16 @@ impl MentoClient {
 
     /// How much of `coin` `usdc_in` Celo USDC buys right now (18 decimals).
     pub async fn amount_out(&self, coin: &Coin, usdc_in: u128) -> Result<u128, MentoError> {
+        if coin.on_uniswap() {
+            // QuoterV2.quoteExactInput(path, amountIn) → (amountOut, …): the first word.
+            let data = format!(
+                "0xcdca1753{}{}{}",
+                word(64),
+                word(usdc_in),
+                bytes_word(&uniswap_path(coin))
+            );
+            return first_amount(&self.call(UNI_QUOTER, &data).await?);
+        }
         self.amount_out_via(&route(coin), usdc_in).await
     }
 
@@ -299,6 +389,25 @@ fn scale(want: u128, input: u128, output: u128) -> Result<u128, MentoError> {
         .ok_or(MentoError::Invalid)
 }
 
+// The first uint256 of a return, or why the call reverted.
+fn first_amount(body: &Value) -> Result<u128, MentoError> {
+    if let Some(error) = body.get("error") {
+        return Err(MentoError::Refused(
+            error["message"].as_str().unwrap_or_default().to_string(),
+        ));
+    }
+    let hex = body["result"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("0x"))
+        .filter(|h| h.len() >= 64)
+        .ok_or(MentoError::Invalid)?;
+    let first = &hex[..64];
+    if !first[..32].bytes().all(|b| b == b'0') {
+        return Err(MentoError::Invalid);
+    }
+    u128::from_str_radix(&first[32..], 16).map_err(|_| MentoError::Invalid)
+}
+
 // The last uint256 of a uint256[] return, or why the call reverted.
 fn last_amount(body: &Value) -> Result<u128, MentoError> {
     if let Some(error) = body.get("error") {
@@ -368,6 +477,44 @@ mod tests {
         ));
     }
 
+    // Live: `cargo test -p engine-execution live_pound -- --ignored`. Reads Celo; sends nothing.
+    #[tokio::test]
+    #[ignore]
+    async fn live_pound_quote() {
+        let mento = MentoClient::new(None).unwrap();
+        let gbp = coin("GBP").unwrap();
+        let usdc = mento.usdc_for(&gbp, 100 * 10u128.pow(18)).await.unwrap();
+        println!("£100 needs {} USDC", usdc as f64 / 1e6);
+        assert!((120_000_000..150_000_000).contains(&usdc));
+    }
+
+    #[test]
+    fn the_pound_pays_out_through_uniswap() {
+        let gbp = coin("GBP").unwrap();
+        assert!(gbp.on_uniswap() && gbp.symbol == "VGBP");
+        assert!(!COINS.iter().any(|c| c.on_uniswap()));
+        let calls = swap_calls(
+            &gbp,
+            10_000_000,
+            7_400_000_000_000_000_000,
+            "0x2222222222222222222222222222222222222222",
+            0,
+        );
+        assert_eq!(calls[0].0, CELO_USDC);
+        assert_eq!(
+            calls[0].1,
+            format!("0x095ea7b3{}{}", word_address(UNI_ROUTER), word(10_000_000))
+        );
+        assert_eq!(calls[1].0, UNI_ROUTER);
+        // viem's encoding of the same call, which ran on Celo in a simulation.
+        assert_eq!(
+            calls[1].1,
+            include_str!("fixtures/uniswap-vgbp-swap.txt").trim()
+        );
+        let quoted = serde_json::json!({"result": format!("0x{}{}", word(7_473_088_320_621_906_000), "0".repeat(192))});
+        assert_eq!(first_amount(&quoted).unwrap(), 7_473_088_320_621_906_000);
+    }
+
     #[test]
     fn each_coin_trades_in_its_own_factory() {
         let kes = coin("KES").unwrap();
@@ -382,7 +529,8 @@ mod tests {
                 ]
             );
         }
-        assert!(coin("GBP").is_none());
+        // Mento's pound pool was empty: the pound goes through Uniswap instead.
+        assert!(coin("GBP").unwrap().on_uniswap());
     }
 
     #[test]
