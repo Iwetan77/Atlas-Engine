@@ -5,8 +5,8 @@
 //! to a Relay deposit address that lands it on Base; USDC is sent there as it is. The gas comes out
 //! of the coin itself. Atlas pays nothing. Checked on Celo on 2026-12-06.
 use crate::mento::{
-    encoded_hops, word, word_address, Hop, MentoClient, MentoError, CELO_USDC, COINS,
-    ORACLE_FACTORY, POOL_FACTORY, ROUTER, USDM,
+    encoded_hops, word, word_address, Hop, MentoClient, MentoError, CELO_USDC, COINS, POOL_FACTORY,
+    ROUTER, USDM,
 };
 use serde_json::{json, Value};
 
@@ -33,6 +33,8 @@ pub struct Asset {
     pub decimals: u32,
     /// What a transaction names to pay its gas in this coin.
     pub fee_currency: &'static str,
+    /// The Mento factory of its USDm pool (unused for USDC and USDT).
+    pub factory: &'static str,
 }
 
 impl Asset {
@@ -48,7 +50,7 @@ impl Asset {
             vec![(USDT, USDM, POOL_FACTORY), (USDM, CELO_USDC, POOL_FACTORY)]
         } else {
             vec![
-                (self.token, USDM, ORACLE_FACTORY),
+                (self.token, USDM, self.factory),
                 (USDM, CELO_USDC, POOL_FACTORY),
             ]
         }
@@ -80,6 +82,7 @@ pub fn assets() -> Vec<Asset> {
             token: CELO_USDC,
             decimals: 6,
             fee_currency: USDC_ADAPTER,
+            factory: POOL_FACTORY,
         },
         Asset {
             symbol: "USDT",
@@ -87,14 +90,16 @@ pub fn assets() -> Vec<Asset> {
             token: USDT,
             decimals: 6,
             fee_currency: USDT_ADAPTER,
+            factory: POOL_FACTORY,
         },
     ];
     all.extend(COINS.iter().map(|c| Asset {
         symbol: c.symbol,
         currency: c.currency,
         token: c.token,
-        decimals: 18,
+        decimals: c.decimals,
         fee_currency: c.token,
+        factory: c.factory,
     }));
     all
 }
@@ -210,6 +215,7 @@ impl MentoClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mento::ORACLE_FACTORY;
 
     const DEPOSIT: &str = "0x2222222222222222222222222222222222222222";
 
@@ -254,6 +260,15 @@ mod tests {
             kes.hops(),
             vec![
                 (kes.token, USDM, ORACLE_FACTORY),
+                (USDM, CELO_USDC, POOL_FACTORY)
+            ]
+        );
+        // The euro sells back through its own pool.
+        let eur = assets().into_iter().find(|a| a.currency == "EUR").unwrap();
+        assert_eq!(
+            eur.hops(),
+            vec![
+                (eur.token, USDM, POOL_FACTORY),
                 (USDM, CELO_USDC, POOL_FACTORY)
             ]
         );
