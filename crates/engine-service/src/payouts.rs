@@ -104,6 +104,126 @@ const COUNTRIES: &[Country] = &[
         name: "Australia",
         currency: "AUD",
     },
+    Country {
+        code: "AT",
+        name: "Austria",
+        currency: "EUR",
+    },
+    Country {
+        code: "BE",
+        name: "Belgium",
+        currency: "EUR",
+    },
+    Country {
+        code: "BG",
+        name: "Bulgaria",
+        currency: "EUR",
+    },
+    Country {
+        code: "HR",
+        name: "Croatia",
+        currency: "EUR",
+    },
+    Country {
+        code: "CY",
+        name: "Cyprus",
+        currency: "EUR",
+    },
+    Country {
+        code: "EE",
+        name: "Estonia",
+        currency: "EUR",
+    },
+    Country {
+        code: "FI",
+        name: "Finland",
+        currency: "EUR",
+    },
+    Country {
+        code: "FR",
+        name: "France",
+        currency: "EUR",
+    },
+    Country {
+        code: "DE",
+        name: "Germany",
+        currency: "EUR",
+    },
+    Country {
+        code: "GR",
+        name: "Greece",
+        currency: "EUR",
+    },
+    Country {
+        code: "IE",
+        name: "Ireland",
+        currency: "EUR",
+    },
+    Country {
+        code: "IT",
+        name: "Italy",
+        currency: "EUR",
+    },
+    Country {
+        code: "LV",
+        name: "Latvia",
+        currency: "EUR",
+    },
+    Country {
+        code: "LT",
+        name: "Lithuania",
+        currency: "EUR",
+    },
+    Country {
+        code: "LU",
+        name: "Luxembourg",
+        currency: "EUR",
+    },
+    Country {
+        code: "MT",
+        name: "Malta",
+        currency: "EUR",
+    },
+    Country {
+        code: "NL",
+        name: "Netherlands",
+        currency: "EUR",
+    },
+    Country {
+        code: "PT",
+        name: "Portugal",
+        currency: "EUR",
+    },
+    Country {
+        code: "SK",
+        name: "Slovakia",
+        currency: "EUR",
+    },
+    Country {
+        code: "SI",
+        name: "Slovenia",
+        currency: "EUR",
+    },
+    Country {
+        code: "ES",
+        name: "Spain",
+        currency: "EUR",
+    },
+    Country {
+        code: "CH",
+        name: "Switzerland",
+        currency: "CHF",
+    },
+    Country {
+        code: "LI",
+        name: "Liechtenstein",
+        currency: "CHF",
+    },
+    Country {
+        code: "JP",
+        name: "Japan",
+        currency: "JPY",
+    },
 ];
 
 fn country(code: &str) -> Option<&'static Country> {

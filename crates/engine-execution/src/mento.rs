@@ -19,12 +19,14 @@ const FORNO: &str = "https://forno.celo.org";
 // recipient, never to anyone else: the swap pays out everything it makes.
 pub const ROOM_BPS: u128 = 20;
 
-/// A local coin: its ISO currency and its token on Celo (18 decimals).
+/// A local coin: its ISO currency, its token on Celo (18 decimals), and the Mento factory whose
+/// USDm pool it trades in (the euro, franc and yen are in the newer pools, the rest by oracle).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Coin {
     pub currency: &'static str,
     pub symbol: &'static str,
     pub token: &'static str,
+    pub factory: &'static str,
 }
 
 pub const COINS: &[Coin] = &[
@@ -32,51 +34,81 @@ pub const COINS: &[Coin] = &[
         currency: "KES",
         symbol: "KESm",
         token: "0x456a3d042c0dbd3db53d5489e98dfb038553b0d0",
+        factory: ORACLE_FACTORY,
     },
     Coin {
         currency: "GHS",
         symbol: "GHSm",
         token: "0xfaea5f3404bba20d3cc2f8c4b0a888f55a3c7313",
+        factory: ORACLE_FACTORY,
     },
     Coin {
         currency: "ZAR",
         symbol: "ZARm",
         token: "0x4c35853a3b4e647fd266f4de678dcc8fec410bf6",
+        factory: ORACLE_FACTORY,
     },
     Coin {
         currency: "XOF",
         symbol: "XOFm",
         token: "0x73f93dcc49cb8a239e2032663e9475dd5ef29a08",
+        factory: ORACLE_FACTORY,
     },
     Coin {
         currency: "NGN",
         symbol: "NGNm",
         token: "0xe2702bd97ee33c88c8f6f92da3b733608aa76f71",
+        factory: ORACLE_FACTORY,
     },
     Coin {
         currency: "PHP",
         symbol: "PHPm",
         token: "0x105d4a9306d2e55a71d2eb95b81553ae1dc20d7b",
+        factory: ORACLE_FACTORY,
     },
     Coin {
         currency: "BRL",
         symbol: "BRLm",
         token: "0xe8537a3d056da446677b9e9d6c5db704eaab4787",
+        factory: ORACLE_FACTORY,
     },
     Coin {
         currency: "COP",
         symbol: "COPm",
         token: "0x8a567e2ae79ca692bd748ab832081c45de4041ea",
+        factory: ORACLE_FACTORY,
     },
     Coin {
         currency: "AUD",
         symbol: "AUDm",
         token: "0x7175504c455076f15c04a2f90a8e352281f492f9",
+        factory: ORACLE_FACTORY,
     },
     Coin {
         currency: "CAD",
         symbol: "CADm",
         token: "0xff4ab19391af240c311c54200a492233052b6325",
+        factory: ORACLE_FACTORY,
+    },
+    // Pools checked on Celo 2026-12-12: about 43k EURm, 24k CHFm and 4.2M JPYm against USDm. GBPm's
+    // pool held no GBPm, so pounds aren't offered.
+    Coin {
+        currency: "EUR",
+        symbol: "EURm",
+        token: "0xd8763cba276a3738e6de85b4b3bf5fded6d6ca73",
+        factory: POOL_FACTORY,
+    },
+    Coin {
+        currency: "CHF",
+        symbol: "CHFm",
+        token: "0xb55a79f398e759e43c95b979163f30ec87ee131d",
+        factory: POOL_FACTORY,
+    },
+    Coin {
+        currency: "JPY",
+        symbol: "JPYm",
+        token: "0xc45ecf20f3cd864b32d9794d6f76814ae8892e20",
+        factory: POOL_FACTORY,
     },
 ];
 
@@ -104,7 +136,7 @@ pub type Hop = (&'static str, &'static str, &'static str);
 fn route(coin: &Coin) -> [Hop; 2] {
     [
         (CELO_USDC, USDM, POOL_FACTORY),
-        (USDM, coin.token, ORACLE_FACTORY),
+        (USDM, coin.token, coin.factory),
     ]
 }
 
@@ -271,7 +303,12 @@ fn scale(want: u128, input: u128, output: u128) -> Result<u128, MentoError> {
 fn last_amount(body: &Value) -> Result<u128, MentoError> {
     if let Some(error) = body.get("error") {
         let text = error["message"].as_str().unwrap_or_default().to_string();
-        if text.contains("no valid median") || text.contains("rate is expired") {
+        // The oracle pools say "no valid median"; the newer pools revert FXMarketClosed() (0xa407143a).
+        let data = error["data"].as_str().unwrap_or_default();
+        if text.contains("no valid median")
+            || text.contains("rate is expired")
+            || data.starts_with("0xa407143a")
+        {
             return Err(MentoError::Closed);
         }
         return Err(MentoError::Refused(text));
@@ -322,10 +359,30 @@ mod tests {
         let weekend =
             serde_json::json!({"error":{"code":3,"message":"execution reverted: no valid median"}});
         assert!(matches!(last_amount(&weekend), Err(MentoError::Closed)));
+        // The euro, franc and yen pools on Saturday 2026-12-12.
+        let closed = serde_json::json!({"error":{"code":3,"message":"execution reverted","data":"0xa407143a"}});
+        assert!(matches!(last_amount(&closed), Err(MentoError::Closed)));
         assert!(matches!(
             last_amount(&serde_json::json!({"error":{"message":"execution reverted"}})),
             Err(MentoError::Refused(_))
         ));
+    }
+
+    #[test]
+    fn each_coin_trades_in_its_own_factory() {
+        let kes = coin("KES").unwrap();
+        assert_eq!(route(&kes)[1], (USDM, kes.token, ORACLE_FACTORY));
+        for currency in ["EUR", "CHF", "JPY"] {
+            let c = coin(currency).unwrap();
+            assert_eq!(
+                route(&c),
+                [
+                    (CELO_USDC, USDM, POOL_FACTORY),
+                    (USDM, c.token, POOL_FACTORY)
+                ]
+            );
+        }
+        assert!(coin("GBP").is_none());
     }
 
     #[test]
