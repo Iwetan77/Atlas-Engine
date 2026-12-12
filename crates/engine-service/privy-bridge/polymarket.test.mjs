@@ -360,3 +360,17 @@ test('lists are shared: one request for everyone asking at once, a recent copy a
   await assert.rejects(s, /Polymarket down/);
   assert.equal(loading.size, 0);
 });
+
+test('search asks Polymarket for open events only, and short names as the full name', async () => {
+  const {markets} = await import('./polymarket.mjs');
+  const saved = globalThis.fetch, asked = [];
+  globalThis.fetch = async (url) => { asked.push(String(url)); return new Response(JSON.stringify({events: []}), {status: 200, headers: {'content-type': 'application/json'}}); };
+  try {
+    await markets({q: '  BTC '});
+    await markets({q: 'lakers'});
+  } finally { globalThis.fetch = saved; }
+  assert.equal(asked.length, 2);
+  assert.match(asked[0], /public-search\?q=bitcoin&/);
+  assert.match(asked[1], /public-search\?q=lakers&/);
+  for (const url of asked) assert.match(url, /&events_status=active&keep_closed_markets=0/);
+});
