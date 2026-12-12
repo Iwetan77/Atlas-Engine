@@ -33,6 +33,8 @@ pub struct Asset {
     pub decimals: u32,
     /// What a transaction names to pay its gas in this coin.
     pub fee_currency: &'static str,
+    /// The Mento factory of its USDm pool (unused for USDC and USDT).
+    pub factory: &'static str,
 }
 
 impl Asset {
@@ -48,7 +50,7 @@ impl Asset {
             vec![(USDT, USDM, POOL_FACTORY), (USDM, CELO_USDC, POOL_FACTORY)]
         } else {
             vec![
-                (self.token, USDM, ORACLE_FACTORY),
+                (self.token, USDM, self.factory),
                 (USDM, CELO_USDC, POOL_FACTORY),
             ]
         }
@@ -80,6 +82,7 @@ pub fn assets() -> Vec<Asset> {
             token: CELO_USDC,
             decimals: 6,
             fee_currency: USDC_ADAPTER,
+            factory: POOL_FACTORY,
         },
         Asset {
             symbol: "USDT",
@@ -87,6 +90,7 @@ pub fn assets() -> Vec<Asset> {
             token: USDT,
             decimals: 6,
             fee_currency: USDT_ADAPTER,
+            factory: POOL_FACTORY,
         },
     ];
     all.extend(COINS.iter().map(|c| Asset {
@@ -95,6 +99,7 @@ pub fn assets() -> Vec<Asset> {
         token: c.token,
         decimals: 18,
         fee_currency: c.token,
+        factory: c.factory,
     }));
     all
 }
@@ -254,6 +259,15 @@ mod tests {
             kes.hops(),
             vec![
                 (kes.token, USDM, ORACLE_FACTORY),
+                (USDM, CELO_USDC, POOL_FACTORY)
+            ]
+        );
+        // The euro sells back through its own pool.
+        let eur = assets().into_iter().find(|a| a.currency == "EUR").unwrap();
+        assert_eq!(
+            eur.hops(),
+            vec![
+                (eur.token, USDM, POOL_FACTORY),
                 (USDM, CELO_USDC, POOL_FACTORY)
             ]
         );
