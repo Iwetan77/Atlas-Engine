@@ -118,6 +118,11 @@ export function shared(held,loading,key,load,{fresh=60000,stale=15*60000}={}){
  if(age<stale){running.catch(()=>{});return Promise.resolve(kept.value);}
  return running;
 }
+// Short names people type, searched as the names Polymarket's events use.
+export const SEARCH_ALIASES={btc:'bitcoin',eth:'ethereum',sol:'solana',xrp:'ripple',doge:'dogecoin',
+ 'man u':'manchester united','man utd':'manchester united','man united':'manchester united','man city':'manchester city',
+ epl:'premier league',ucl:'champions league',psg:'paris saint-germain',spurs:'tottenham',barca:'barcelona',
+ nfl:'nfl',nba:'nba',us:'united states',usa:'united states',uk:'united kingdom'};
 export async function markets({q='',offset=0,topic='',country=null}={}){
  if(q.length>100||!Number.isInteger(offset)||offset<0||offset>2000||!/^[a-z0-9-]{0,40}$/.test(topic))throw new Error('Invalid search');
  const view=e=>{try{return eventView(e,topicOf(e));}catch{return null;}};
@@ -125,7 +130,9 @@ export async function markets({q='',offset=0,topic='',country=null}={}){
  if(words){
   // A search is kept a minute; it isn't served older than that (new markets should turn up).
   return shared(searches,searching,words,async()=>{
-   const search=await request('gamma','/public-search?q='+encodeURIComponent(words)+'&limit_per_type=20&search_profiles=false');
+   // Open events only: without this Polymarket fills the 20 places with finished ones, and dropping
+   // those left "lakers", "election" and "btc" empty (2026-12-12).
+   const search=await request('gamma','/public-search?q='+encodeURIComponent(SEARCH_ALIASES[words]??words)+'&limit_per_type=20&search_profiles=false&events_status=active&keep_closed_markets=0');
    const raw=search?.events?.flatMap(e=>e.markets??[])??[];
    for(const m of raw)if(m.conditionId)knownMarkets.set(m.conditionId,String(m.id));
    return {markets:raw.map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable),
