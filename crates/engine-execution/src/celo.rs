@@ -5,8 +5,8 @@
 //! to a Relay deposit address that lands it on Base; USDC is sent there as it is. The gas comes out
 //! of the coin itself. Atlas pays nothing. Checked on Celo on 2026-12-06.
 use crate::mento::{
-    encoded_hops, word, word_address, Hop, MentoClient, MentoError, CELO_USDC, COINS,
-    ORACLE_FACTORY, POOL_FACTORY, ROUTER, USDM,
+    encoded_hops, word, word_address, Hop, MentoClient, MentoError, CELO_USDC, COINS, POOL_FACTORY,
+    ROUTER, USDM,
 };
 use serde_json::{json, Value};
 
@@ -215,6 +215,7 @@ impl MentoClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mento::ORACLE_FACTORY;
 
     const DEPOSIT: &str = "0x2222222222222222222222222222222222222222";
 
