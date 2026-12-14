@@ -133,10 +133,10 @@ export async function markets({q='',offset=0,topic='',country=null}={}){
    // Open events only: without this Polymarket fills the 20 places with finished ones, and dropping
    // those left "lakers", "election" and "btc" empty (2026-12-12).
    const search=await request('gamma','/public-search?q='+encodeURIComponent(SEARCH_ALIASES[words]??words)+'&limit_per_type=20&search_profiles=false&events_status=active&keep_closed_markets=0');
-   const raw=search?.events?.flatMap(e=>e.markets??[])??[];
-   for(const m of raw)if(m.conditionId)knownMarkets.set(m.conditionId,String(m.id));
-   return {markets:raw.map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable),
-    events:(search?.events??[]).map(view).filter(Boolean),nextOffset:null};
+   for(const m of search?.events?.flatMap(e=>e.markets??[])??[])if(m.conditionId)knownMarkets.set(m.conditionId,String(m.id));
+   // Events only: each carries the markets its card shows. Every market again as its own list made
+   // "lakers" 1.2 MB (651 markets) that the search screen never showed (2026-12-15).
+   return {markets:[],events:(search?.events??[]).map(view).filter(Boolean),nextOffset:null};
   },{stale:0});
  }
  const key=topic+'|'+region(country)+'|'+(country??'')+'|'+offset;
@@ -702,6 +702,14 @@ export async function progress(owner,input){
  }
  if(input.depositAddress)return {bridge:await request('bridge','/status/'+encodeURIComponent(input.depositAddress))};
  return account(owner);
+}
+// Reading markets is the same for everyone: these answer without the user's account.
+export const READ_ROUTES=['feed','markets','chart'];
+export function readOnly(route,input){
+ if(route==='feed')return feed(input);
+ if(route==='markets')return markets(input);
+ if(route==='chart')return priceHistory(input);
+ throw new Error('Unknown prediction route');
 }
 export async function handle(route,input,{owner,userId,solanaWallet}){
  if(!owner)throw new Error('Your Atlas wallet is not ready.');
