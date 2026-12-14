@@ -289,14 +289,14 @@ test('a prediction approval tells the phone its domain type, and signs the same 
   assert.equal(await account.signTypedData(told), await account.signTypedData(typed));
   assert.equal(withDomainType(told), told);
 });
-test('a search returns whole events too, drawn like For you',async()=>{
+test('a search returns whole events, drawn like For you, and no second copy of their markets',async()=>{
  const saved=globalThis.fetch,seen=[];
  const event={id:42,title:'What price will Bitcoin hit in December?',tags:[{label:'Bitcoin'}],volume24hr:5000,
   markets:[{...captured.market,id:'1',groupItemTitle:'↑ 40,000'},{...captured.market,id:'2',groupItemTitle:'↑ 35,000'}]};
  globalThis.fetch=async(url)=>{seen.push(String(url));return new Response(JSON.stringify({events:[event]}),{status:200});};
  try{
   const out=await searchMarkets({q:'bitcoin'});
-  assert.equal(out.markets.length,2);
+  assert.deepEqual(out.markets,[]);
   assert.equal(out.events.length,1);
   assert.equal(out.events[0].eventId,'42');
   assert.equal(out.events[0].topic,'crypto');
@@ -373,4 +373,16 @@ test('search asks Polymarket for open events only, and short names as the full n
   assert.match(asked[0], /public-search\?q=bitcoin&/);
   assert.match(asked[1], /public-search\?q=lakers&/);
   for (const url of asked) assert.match(url, /&events_status=active&keep_closed_markets=0/);
+});
+
+test('a search sends events only, and reads answer without an account', async () => {
+  const {markets, readOnly: read, READ_ROUTES} = await import('./polymarket.mjs');
+  const saved = globalThis.fetch;
+  globalThis.fetch = async () => new Response(JSON.stringify({events: [{id: 1, title: 'Lakers', markets: [{id: 7, conditionId: '0xabc'}]}]}), {status: 200, headers: {'content-type': 'application/json'}});
+  try {
+    assert.deepEqual((await markets({q: 'lakers sends events only'})).markets, []);
+    assert.deepEqual(READ_ROUTES, ['feed', 'markets', 'chart']);
+    assert.deepEqual((await read('markets', {q: 'lakers read route'})).markets, []);
+    assert.throws(() => read('order', {}), /Unknown prediction route/);
+  } finally { globalThis.fetch = saved; }
 });

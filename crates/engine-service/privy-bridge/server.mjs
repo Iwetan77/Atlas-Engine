@@ -1,5 +1,5 @@
 import {notificationKeys,sendWebNotification} from './notifications.mjs';
-import {handle as predictions,availability as predictionAvailability,feed as predictionFeed} from './polymarket.mjs';
+import {handle as predictions,availability as predictionAvailability,readOnly as predictionRead,READ_ROUTES as predictionReads} from './polymarket.mjs';
 function approvalFailure(error,fallback){const reason=error.message??fallback;return error.maybeSent||error.sent?.length?reason:reason+'; nothing was sent';}
 import {DeviceApprovals,deviceSign} from './device-approval.mjs';
 import {coinBalance,walletBalances} from './sui-swap.mjs';
@@ -207,9 +207,9 @@ const server = createServer(async (request, response) => {
     if (typeof userId !== 'string' || !userId.startsWith('did:privy:')) {
       throw new Error('invalid identity');
     }
-    // For you is the same for everyone in a region: no account lookup to wait on.
-    if (predictionRoute === 'feed') {
-      try { send(response, 200, await predictionFeed(input)); }
+    // For you, a search, a topic and a chart are the same for everyone: no account lookup to wait on.
+    if (predictionReads.includes(predictionRoute)) {
+      try { send(response, 200, await predictionRead(predictionRoute, input)); }
       catch (error) { send(response, 409, {error: error.message ?? 'Predictions unavailable'}); }
       return;
     }
