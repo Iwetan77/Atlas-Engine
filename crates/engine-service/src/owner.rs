@@ -745,13 +745,74 @@ impl Mover {
     }
 }
 
+// What each waiting deposit address holds now, as HQ shows it. Kept 5 minutes; a deposit that
+// arrived or was refunded is kept for good. One the app shows for 2 hours and nothing came to is
+// "expired" (an address people asked for and didn't use).
+static DEPOSITS: LazyLock<Mutex<HashMap<String, (i64, String)>>> = LazyLock::new(Default::default);
+const DEPOSIT_RECHECK_MS: i64 = 5 * 60_000;
+
+fn deposit_state_name(status: &str, created_ms: i64, now: i64) -> &'static str {
+    let window = near_intents::DEPOSIT_WINDOW_SECS as i64 * 1000;
+    match status {
+        "SUCCESS" => "filled",
+        "REFUNDED" => "refunded",
+        "PENDING_DEPOSIT" if now > created_ms + window => "expired",
+        "PENDING_DEPOSIT" | "KNOWN_DEPOSIT_TX" | "PROCESSING" => "pending",
+        _ => "failed",
+    }
+}
+
+async fn deposits_now(
+    state: &AppState,
+    waiting: Vec<(String, Option<String>, i64)>,
+) -> HashMap<String, String> {
+    let now = now_ms();
+    let mut known = HashMap::new();
+    let mut checks = tokio::task::JoinSet::new();
+    for (address, memo, created) in waiting {
+        let held = DEPOSITS.lock().ok().and_then(|d| d.get(&address).cloned());
+        match held {
+            Some((at, name))
+                if matches!(name.as_str(), "filled" | "refunded")
+                    || now - at < DEPOSIT_RECHECK_MS =>
+            {
+                known.insert(address, name);
+            }
+            _ => {
+                let state = state.clone();
+                checks.spawn(async move {
+                    let status = tokio::time::timeout(
+                        Duration::from_secs(8),
+                        near_intents::deposit_state(&state, &address, memo.as_deref()),
+                    )
+                    .await;
+                    let name = match status {
+                        Ok(Ok(s)) => Some(deposit_state_name(&s.status, created, now_ms())),
+                        _ => None,
+                    };
+                    (address, name)
+                });
+            }
+        }
+    }
+    while let Some(Ok((address, name))) = checks.join_next().await {
+        if let Some(name) = name {
+            if let Ok(mut held) = DEPOSITS.lock() {
+                held.insert(address.clone(), (now, name.to_owned()));
+            }
+            known.insert(address, name.to_owned());
+        }
+    }
+    known
+}
+
 async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
     let pg = database().await?;
     let rows = |sql: &'static str| {
         let pg = pg.clone();
         async move { pg.query(sql, &[]).await.map_err(unavailable) }
     };
-    let (names, trades, receipts, ramps, perps, joined, country_of) = tokio::join!(
+    let (names, trades, receipts, ramps, perps, intents, joined, country_of) = tokio::join!(
         rows(
             "SELECT e.user_id, h.handle, e.email FROM atlas_email_contacts e LEFT JOIN atlas_handles h USING (user_id)
              UNION SELECT h.user_id, h.handle, NULL FROM atlas_handles h
@@ -761,10 +822,12 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
         rows("SELECT owner, payload FROM atlas_receipts"),
         rows("SELECT owner, payload FROM atlas_daya_ramps"),
         rows("SELECT owner, payload, expires_at_ms FROM atlas_perp_intents"),
+        rows("SELECT intent_id, payload FROM atlas_near_intents"),
         signups(state),
         countries(&pg),
     );
-    let (names, trades, receipts, ramps, perps) = (names?, trades?, receipts?, ramps?, perps?);
+    let (names, trades, receipts, ramps, perps, intents) =
+        (names?, trades?, receipts?, ramps?, perps?, intents?);
     let parse = |raw: String| serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
     let catalog = markets::catalog(&state.markets).await.unwrap_or_default();
 
@@ -807,18 +870,48 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
         );
     }
 
-    // Bank deposits and cash-outs: the ramp's own state (receipts aren't updated when Daya finishes).
-    let ramp_status: HashMap<(String, String), String> = ramps
+    // Receipts are written when something starts and aren't always updated after, so each row's
+    // state comes from what it belongs to: a bank deposit or cash-out from its Daya ramp (by the
+    // receipt it names; one still waiting past its deadline expired), a send from its intent, and a
+    // deposit from what 1Click or Relay says about its address now.
+    let now = now_ms();
+    let ramp_status: HashMap<String, String> = ramps
         .iter()
-        .map(|row| {
+        .filter_map(|row| {
             let p = parse(row.get(1));
-            let amount = p["usdc_units"].to_string().trim_matches('"').to_owned();
-            (
-                (row.get::<_, String>(0), amount),
-                p["status"].as_str().unwrap_or("waiting").to_owned(),
-            )
+            let status = p["status"].as_str().unwrap_or("waiting");
+            let lapsed = as_ms(&p["expires_ms"]).is_some_and(|at| at < now);
+            let status = if status == "waiting" && lapsed {
+                "expired"
+            } else {
+                status
+            };
+            Some((p["receipt"].as_str()?.to_owned(), status.to_owned()))
         })
         .collect();
+    let intent_status: HashMap<String, String> = intents
+        .iter()
+        .filter_map(|row| {
+            let p = parse(row.get(1));
+            Some((row.get(0), p["status"]["state"].as_str()?.to_owned()))
+        })
+        .collect();
+    let deposits = deposits_now(
+        state,
+        receipts
+            .iter()
+            .map(|row| parse(row.get(1)))
+            .filter(|p| p["kind"] == "deposit" && p["state"] == "pending")
+            .filter_map(|p| {
+                Some((
+                    p["depositAddress"].as_str()?.to_owned(),
+                    p["depositMemo"].as_str().map(str::to_owned),
+                    as_ms(&p["createdAtUnixMs"])?,
+                ))
+            })
+            .collect(),
+    )
+    .await;
     for row in &receipts {
         let owner: String = row.get(0);
         let p = parse(row.get(1));
@@ -830,10 +923,16 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
         if matches!(kind, "buy" | "sell" | "") {
             continue;
         }
-        let amount = p["usdcUnits"].to_string().trim_matches('"').to_owned();
-        let state_name = match ramp_status.get(&(owner.clone(), amount)) {
-            Some(status) if matches!(kind, "onramp" | "offramp") => status.clone(),
-            _ => p["state"].as_str().unwrap_or("").to_owned(),
+        let own = p["state"].as_str().unwrap_or("").to_owned();
+        let known = |held: &HashMap<String, String>, key: &str| {
+            p[key].as_str().and_then(|k| held.get(k)).cloned()
+        };
+        let state_name = match kind {
+            "onramp" | "offramp" => known(&ramp_status, "id")
+                .or_else(|| known(&ramp_status, "intentId"))
+                .unwrap_or(own),
+            "deposit" if own == "pending" => known(&deposits, "depositAddress").unwrap_or(own),
+            _ => known(&intent_status, "intentId").unwrap_or(own),
         };
         let usd = units(&p["usdcUnits"]);
         let done = matches!(state_name.as_str(), "filled" | "completed" | "claimed");
@@ -957,6 +1056,30 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
 
 #[cfg(test)]
 mod tests {
+    use super::deposit_state_name;
+
+    #[test]
+    fn a_deposit_shows_what_its_address_got() {
+        let made = 1_000_000;
+        let later = made + 3 * 3600 * 1000;
+        assert_eq!(deposit_state_name("SUCCESS", made, later), "filled");
+        assert_eq!(
+            deposit_state_name("PENDING_DEPOSIT", made, made + 60_000),
+            "pending"
+        );
+        // Asked for an address and sent nothing in the 2 hours it was shown.
+        assert_eq!(
+            deposit_state_name("PENDING_DEPOSIT", made, later),
+            "expired"
+        );
+        assert_eq!(deposit_state_name("PROCESSING", made, later), "pending");
+        assert_eq!(deposit_state_name("REFUNDED", made, later), "refunded");
+        assert_eq!(
+            deposit_state_name("INCOMPLETE_DEPOSIT", made, later),
+            "failed"
+        );
+    }
+
     #[test]
     fn days_are_utc_calendar_dates() {
         assert_eq!(super::day(0), "1970-01-01");
