@@ -210,7 +210,7 @@ fn venue_money(value: &str, currency: &str, rate: u128) -> Result<Value, ApiErro
     }
     Ok(json!({"amount":format!("{:.6}",usd*rate as f64/1_000_000.0),"currency":currency}))
 }
-async fn bridge(
+pub(super) async fn bridge(
     state: &AppState,
     headers: &HeaderMap,
     route: &str,
