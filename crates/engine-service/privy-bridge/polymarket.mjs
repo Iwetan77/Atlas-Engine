@@ -226,10 +226,13 @@ export async function market(id){
  if(!view)throw new Error('Market details unavailable');knownMarkets.set(view.conditionId,view.marketId);return {raw,view};
 }
 const histories=new Map();
+// Polymarket's price history, {data:[{timestamp,price}]} (its data API; the CLOB's /prices-history,
+// {history:[{t,p}]}, was retired in December 2026 and is still read the same way).
 export function historyPoints(body, now=Date.now()) {
- if(!Array.isArray(body?.history))throw new Error('Prediction history is unavailable.');
+ const rows=Array.isArray(body?.data)?body.data.map(r=>({t:r?.timestamp,p:r?.price})):body?.history;
+ if(!Array.isArray(rows))throw new Error('Prediction history is unavailable.');
  const points=new Map();
- for(const row of body.history){
+ for(const row of rows){
   if(typeof row?.t!=='number'||!Number.isFinite(row.t)||row.t<=0||row.t*1000>now+60000||
      typeof row?.p!=='number'||!Number.isFinite(row.p)||row.p<0||row.p>1)continue;
   points.set(Math.round(row.t*1000),row.p);
@@ -239,15 +242,15 @@ export function historyPoints(body, now=Date.now()) {
  return Array.from({length:480},(_,i)=>sorted[Math.round(i*(sorted.length-1)/479)]);
 }
 export async function priceHistory({marketId,range='1D'}){
- const ranges={'1D':['1d',5],'1W':['1w',30],'1M':['1m',120],ALL:['max',360]};
+ const ranges={'1D':['1d',300],'1W':['1w',1800],'1M':['1m',7200],ALL:['max',21600]};
  if(!Object.hasOwn(ranges,range))throw new Error('Invalid chart range');
  if(!/^\d{1,15}$/.test(marketId??''))throw new Error('Market not found');
  const key=marketId+':'+range, cached=histories.get(key);
  if(cached&&cached.expires>Date.now())return cached.promise;
  const promise=(async()=>{
-  const {view}=await market(marketId),[interval,fidelity]=ranges[range];
+  const {view}=await market(marketId),[interval,bucket]=ranges[range];
   const series=await Promise.all(view.outcomes.map(async outcome=>{
-   const body=await request('clob','/prices-history?'+new URLSearchParams({market:outcome.tokenId,interval,fidelity:String(fidelity)}));
+   const body=await request('data','/v2/prices-history?'+new URLSearchParams({token_id:outcome.tokenId,interval,bucket_seconds:String(bucket)}));
    return {label:outcome.label,tokenId:outcome.tokenId,points:historyPoints(body)};
   }));
   return {marketId,range,series};
