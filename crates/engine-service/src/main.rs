@@ -24,6 +24,7 @@ mod pending;
 mod pin;
 mod pockets;
 mod positions;
+mod prediction_share;
 mod predictions;
 mod price_alerts;
 mod push;
@@ -71,6 +72,7 @@ struct AppState {
     push: push::PushState,
     price_alerts: price_alerts::AlertState,
     asset_shares: asset_share::ShareState,
+    prediction_shares: prediction_share::PredictionShares,
     hl: hl::HlState,
     earn: earn::EarnState,
     blend: blend::BlendState,
@@ -128,6 +130,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let notifications = notifications::NotificationState::new().await?;
     let push = push::PushState::new(notifications.pg.clone()).await?;
     let asset_shares = asset_share::ShareState::new(notifications.pg.clone()).await?;
+    let prediction_shares =
+        prediction_share::PredictionShares::new(notifications.pg.clone()).await?;
     let state = AppState {
         user_id,
         base_wallet,
@@ -153,6 +157,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         push,
         price_alerts: price_alerts::AlertState::new().await?,
         asset_shares,
+        prediction_shares,
         hl: hl::HlState::new().await?,
         earn: earn::EarnState::default(),
         blend: blend::BlendState::new().await?,
@@ -214,6 +219,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/v1/asset-shares/{code}", get(asset_share::lookup))
         .route("/a/{code}", get(asset_share::short_share))
         .route("/a/{code}/card.png", get(asset_share::card))
+        .route("/v1/prediction-shares", post(prediction_share::create))
+        .route(
+            "/v1/prediction-shares/{code}",
+            get(prediction_share::lookup),
+        )
+        .route("/p/{code}", get(prediction_share::short_share))
+        .route("/p/{code}/card.png", get(prediction_share::card))
         .route("/_expo/{*path}", get(web::asset))
         .route("/assets/{*path}", get(web::asset))
         // Country flags for the account setup (country-flag-icons, MIT).

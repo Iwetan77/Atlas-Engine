@@ -364,6 +364,8 @@ fn allowed_icon_url(text: &str) -> Option<reqwest::Url> {
         "token-icons.s3.amazonaws.com",
         "cryptologos.cc",
         "cdn.dexscreener.com",
+        // Polymarket's market artwork, for prediction cards.
+        "polymarket-upload.s3.us-east-2.amazonaws.com",
     ];
     approved.contains(&host.as_str()).then_some(url)
 }
@@ -390,7 +392,7 @@ fn local_icon_data(symbol: &str) -> Option<String> {
     };
     Some(format!("data:image/png;base64,{}", STANDARD.encode(bytes)))
 }
-async fn icon_data(row: &Value) -> Option<String> {
+pub(super) async fn icon_data(row: &Value) -> Option<String> {
     let url = allowed_icon_url(row["iconUrl"].as_str()?)?;
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(4))
@@ -475,7 +477,7 @@ fn sanitize_icon(bytes: &[u8]) -> Option<Vec<u8>> {
     );
     pixmap.encode_png().ok()
 }
-fn bounded_text(text: &str, max: usize) -> String {
+pub(super) fn bounded_text(text: &str, max: usize) -> String {
     let mut text = text
         .chars()
         .filter(|c| !c.is_control())
@@ -641,7 +643,7 @@ fn card_svg(row: &Value, code: &str, icon: Option<&str>) -> String {
         chip_mid = 1128.0 - chip_width / 2.0,
     )
 }
-fn render_card(svg: &str) -> Result<Vec<u8>, ApiError> {
+pub(super) fn render_card(svg: &str) -> Result<Vec<u8>, ApiError> {
     let mut options = resvg::usvg::Options::default();
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     options
@@ -650,6 +652,9 @@ fn render_card(svg: &str) -> Result<Vec<u8>, ApiError> {
     options
         .fontdb_mut()
         .load_font_data(include_bytes!("../assets/social/Inter-Bold.ttf").to_vec());
+    options
+        .fontdb_mut()
+        .load_font_data(include_bytes!("../assets/social/SpaceGrotesk-Bold.ttf").to_vec());
     // Only inline sanitized artwork is present; no remote URLs or paths are passed to the renderer.
     let tree = resvg::usvg::Tree::from_str(svg, &options).map_err(unavailable)?;
     let mut pixmap =
@@ -704,7 +709,7 @@ pub(super) async fn card(State(state): State<AppState>, Path(code): Path<String>
     }
     png_response(png)
 }
-fn png_response(png: Vec<u8>) -> Response {
+pub(super) fn png_response(png: Vec<u8>) -> Response {
     (
         [
             (header::CONTENT_TYPE, "image/png"),
@@ -714,7 +719,7 @@ fn png_response(png: Vec<u8>) -> Response {
     )
         .into_response()
 }
-fn escape(value: &str) -> String {
+pub(super) fn escape(value: &str) -> String {
     value
         .replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -765,7 +770,7 @@ pub(super) fn social_metadata(html: &str, title: &str, description: &str, url: &
     let meta=format!("<title>{t}</title><meta property=\"og:title\" content=\"{t}\"/><meta property=\"og:description\" content=\"{d}\"/><meta property=\"og:url\" content=\"{u}\"/><meta name=\"twitter:title\" content=\"{t}\"/><meta name=\"twitter:description\" content=\"{d}\"/><meta name=\"description\" content=\"{d}\"/>",t=escape(title),d=escape(description),u=escape(url));
     cleaned.replacen("</head>", &(meta + "</head>"), 1)
 }
-fn social_image_metadata(html: &str, image: &str) -> String {
+pub(super) fn social_image_metadata(html: &str, image: &str) -> String {
     let cleaned = remove_meta(
         html,
         &[
