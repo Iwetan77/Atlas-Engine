@@ -232,6 +232,35 @@ fn as_ms(v: &Value) -> Option<i64> {
     let n = v.as_i64().or_else(|| v.as_str()?.parse().ok())?;
     Some(if n < 100_000_000_000 { n * 1000 } else { n })
 }
+// An Atlas Link's state as HQ shows it: open, claiming, claimed, cancelled, or expired once an
+// open link is past its date.
+fn link_state(p: &Value, now: i64) -> &str {
+    let state = p["state"].as_str().unwrap_or("open");
+    match state {
+        "open" if as_ms(&p["expires_ms"]).is_some_and(|at| at < now) => "expired",
+        "claimed" if p["settled"] == false => "claiming",
+        _ => state,
+    }
+}
+// The link a cash-link receipt made: the one it names, else the sender's link made nearest to it
+// (within 15 minutes; older receipts don't name theirs).
+fn receipt_link<'a>(made: &[&'a Value], escrow: Option<&str>, at: i64) -> Option<&'a Value> {
+    if let Some(escrow) = escrow {
+        return made
+            .iter()
+            .find(|p| {
+                p["escrow"]
+                    .as_str()
+                    .is_some_and(|e| e.eq_ignore_ascii_case(escrow))
+            })
+            .copied();
+    }
+    made.iter()
+        .filter_map(|p| Some((as_ms(&p["created_ms"])?.abs_diff(at), *p)))
+        .filter(|(gap, _)| *gap <= 15 * 60 * 1000)
+        .min_by_key(|(gap, _)| *gap)
+        .map(|(_, p)| p)
+}
 fn units(v: &Value) -> f64 {
     v.as_str()
         .and_then(|s| s.parse::<f64>().ok())
@@ -812,7 +841,7 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
         let pg = pg.clone();
         async move { pg.query(sql, &[]).await.map_err(unavailable) }
     };
-    let (names, trades, receipts, ramps, perps, intents, joined, country_of) = tokio::join!(
+    let (names, trades, receipts, ramps, perps, intents, links, joined, country_of) = tokio::join!(
         rows(
             "SELECT e.user_id, h.handle, e.email FROM atlas_email_contacts e LEFT JOIN atlas_handles h USING (user_id)
              UNION SELECT h.user_id, h.handle, NULL FROM atlas_handles h
@@ -823,11 +852,12 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
         rows("SELECT owner, payload FROM atlas_daya_ramps"),
         rows("SELECT owner, payload, expires_at_ms FROM atlas_perp_intents"),
         rows("SELECT intent_id, payload FROM atlas_near_intents"),
+        rows("SELECT owner, payload FROM atlas_cashlinks"),
         signups(state),
         countries(&pg),
     );
-    let (names, trades, receipts, ramps, perps, intents) =
-        (names?, trades?, receipts?, ramps?, perps?, intents?);
+    let (names, trades, receipts, ramps, perps, intents, links) =
+        (names?, trades?, receipts?, ramps?, perps?, intents?, links?);
     let parse = |raw: String| serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
     let catalog = markets::catalog(&state.markets).await.unwrap_or_default();
 
@@ -889,6 +919,24 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
             Some((p["receipt"].as_str()?.to_owned(), status.to_owned()))
         })
         .collect();
+    // What a bank was sent for a link's claim, by the ramp's receipt.
+    let ramp_usdc: HashMap<String, f64> = ramps
+        .iter()
+        .filter_map(|row| {
+            let p = parse(row.get(1));
+            Some((p["receipt"].as_str()?.to_owned(), units(&p["usdc_units"])))
+        })
+        .collect();
+    // Atlas Links, by sender: a link's receipt isn't updated when it's claimed; the link is.
+    let links: Vec<(String, Value)> = links
+        .iter()
+        .map(|row| (row.get(0), parse(row.get(1))))
+        .collect();
+    let link_status = |p: &Value| link_state(p, now).to_owned();
+    let mut links_of: HashMap<&str, Vec<&Value>> = HashMap::new();
+    for (owner, p) in &links {
+        links_of.entry(owner.as_str()).or_default().push(p);
+    }
     let intent_status: HashMap<String, String> = intents
         .iter()
         .filter_map(|row| {
@@ -932,6 +980,11 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
                 .or_else(|| known(&ramp_status, "intentId"))
                 .unwrap_or(own),
             "deposit" if own == "pending" => known(&deposits, "depositAddress").unwrap_or(own),
+            "cashlink" => links_of
+                .get(owner.as_str())
+                .and_then(|made| receipt_link(made, p["linkEscrow"].as_str(), at))
+                .map(link_status)
+                .unwrap_or(own),
             _ => known(&intent_status, "intentId").unwrap_or(own),
         };
         let usd = units(&p["usdcUnits"]);
@@ -952,6 +1005,29 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
         }
         let title = p["title"].as_str().unwrap_or(kind).to_owned();
         event(&owner, at, kind, title, usd, &state_name, "");
+    }
+    // A link claimed: to a bank, as Daya paid it out; to an @handle, once it landed.
+    for (owner, p) in &links {
+        let Some(at) = as_ms(&p["claim_started_ms"]).filter(|at| *at > 0) else {
+            continue;
+        };
+        let Some(claimer) = p["claimer"].as_str() else {
+            continue;
+        };
+        let escrow = p["escrow"].as_str().unwrap_or("");
+        let payout = ramp_usdc.get(&format!("cashlink-{escrow}"));
+        let (title, state_name) = match claimer.strip_prefix("handle:") {
+            Some(handle) => (format!("Link claimed by @{handle}"), link_status(p)),
+            None => (
+                "Link claimed to a bank".to_owned(),
+                ramp_status
+                    .get(&format!("cashlink-{escrow}"))
+                    .cloned()
+                    .unwrap_or_else(|| link_status(p)),
+            ),
+        };
+        let usd = payout.copied().unwrap_or_else(|| units(&p["amount_units"]));
+        event(owner, at, "cashlink", title, usd, &state_name, "base");
     }
     for row in &perps {
         let owner: String = row.get(0);
@@ -1056,7 +1132,29 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
 
 #[cfg(test)]
 mod tests {
-    use super::deposit_state_name;
+    use super::{deposit_state_name, link_state, receipt_link};
+    use serde_json::json;
+
+    #[test]
+    fn a_link_receipt_shows_its_link() {
+        const T: i64 = 1_797_699_887_317;
+        const DAY: i64 = 86_400_000;
+        let open = json!({"escrow":"0xAa","state":"open","created_ms":T,"expires_ms":T + DAY});
+        let claimed = json!({"escrow":"0xbb","state":"claimed","settled":true,
+            "created_ms":T + 20 * 60 * 1000,"expires_ms":T + DAY});
+        let made = [&open, &claimed];
+        assert_eq!(receipt_link(&made, Some("0xaa"), 0), Some(&open));
+        assert_eq!(
+            receipt_link(&made, None, T + 19 * 60 * 1000),
+            Some(&claimed)
+        );
+        assert_eq!(receipt_link(&made, None, T + 60 * 60 * 1000), None);
+        assert_eq!(link_state(&open, T + 1), "open");
+        assert_eq!(link_state(&open, T + 2 * DAY), "expired");
+        assert_eq!(link_state(&claimed, T + 2 * DAY), "claimed");
+        let landing = json!({"state":"claimed","settled":false});
+        assert_eq!(link_state(&landing, 0), "claiming");
+    }
 
     #[test]
     fn a_deposit_shows_what_its_address_got() {
