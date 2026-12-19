@@ -999,6 +999,14 @@ impl DayaState {
         }
         Ok(())
     }
+    // What a cash out paid the bank (naira micros), once Daya says it's done.
+    pub(super) async fn paid_ngn(&self, receipt: &str) -> Result<Option<u128>, ApiError> {
+        Ok(self
+            .ramp("receipt", receipt)
+            .await?
+            .filter(|r| r.status == "completed")
+            .and_then(|r| r.paid_ngn?.parse().ok()))
+    }
     // A bank account was just paid: it goes to the top of recents (a favorite stays one).
     pub(super) async fn paid(&self, owner: &str, payout: &Payout) -> Result<(), ApiError> {
         let favorite = self
