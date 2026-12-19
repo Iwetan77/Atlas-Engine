@@ -292,6 +292,23 @@ pub(super) async fn get(
     let rate = app_balance::fx_rate(&link.currency).await?;
     // The amount in the sender's currency at today's rate (micros), to the cent.
     let micros = link.amount_units.saturating_mul(rate) / 1_000_000;
+    let shown = public_state(&link, now_ms());
+    // Claimed to a bank: what the bank was paid, once it was.
+    let to_bank = link
+        .claimer
+        .as_deref()
+        .is_some_and(|c| c.starts_with("bank:"));
+    let paid = if to_bank && shown == "claimed" {
+        state
+            .daya
+            .paid_ngn(&format!("cashlink-{}", link.escrow))
+            .await
+            .ok()
+            .flatten()
+            .map(|n| json!({"amount":decimal(n),"currency":"NGN"}))
+    } else {
+        None
+    };
     Ok(Json(json!({
         "linkId":link.escrow,
         "shortCode":short_code(&link.escrow),
@@ -300,7 +317,8 @@ pub(super) async fn get(
             "currency":link.currency},
         "sender":{"displayName":link.sender_name,"handle":link.sender_handle},
         "message":link.message,
-        "state":public_state(&link, now_ms()),
+        "state":shown,
+        "paid":paid,
         "expiresAtUnixMs":link.expires_ms
     })))
 }
