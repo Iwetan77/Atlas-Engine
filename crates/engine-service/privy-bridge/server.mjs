@@ -7,6 +7,7 @@ import {buildRef,buildNearCashout,finishNearCalls,keepRefWarm,prepareRef,quoteRe
 import {createServer} from 'node:http';
 import {createHash, randomUUID} from 'node:crypto';
 import {PrivyClient} from '@privy-io/node';
+import {PrivyKeys, SignInCheckUnavailable} from './privy-keys.mjs';
 import {buildSale,finishSale,buildSuiTransfer,buildSuiTransferAll,finishSuiTransfer,quoteSwap, buildSuiSwap, finishSuiSwap, rawSignRequest, prepareSuiCashout, quoteSale, prepareSale, saleGasBudget} from './sui-swap.mjs';
 import {checkSignature, escrowKey, signable, signForEscrow} from './base-authorization.mjs';
 import {arcPayout, arcState, TooCostly} from './arc-escrow.mjs';
@@ -26,6 +27,7 @@ const appId = process.env.PRIVY_APP_ID;
 const appSecret = process.env.PRIVY_APP_SECRET;
 if (!appId || !appSecret) throw new Error('PRIVY_APP_ID and PRIVY_APP_SECRET are required');
 const privy = new PrivyClient({appId, appSecret});
+const signInKeys = new PrivyKeys(appId).start();
 const port = Number(process.env.PRIVY_BRIDGE_PORT ?? 3101);
 if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('invalid bridge port');
 
@@ -198,9 +200,10 @@ const server = createServer(async (request, response) => {
     if (typeof accessToken !== 'string' || !accessToken) throw new Error('token required');
     let claims;
     try {
-      claims = await privy.utils().auth().verifyAccessToken(accessToken);
-    } catch {
-      send(response, 401, {error: 'invalid or expired Privy access token'});
+      claims = await signInKeys.verify(accessToken);
+    } catch (error) {
+      if (error instanceof SignInCheckUnavailable) send(response, 503, {error: 'sign-in check unavailable'});
+      else send(response, 401, {error: 'invalid or expired Privy access token'});
       return;
     }
     const userId = claims.userId ?? claims.user_id;
