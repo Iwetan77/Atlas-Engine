@@ -899,6 +899,11 @@ async fn target(state: &AppState, to: &ClaimTo) -> Result<Target, ApiError> {
     }
 }
 
+// The naira a gift shows on its page (micros, to the kobo) less what the bank gets.
+fn shown_fee(amount_units: u128, ngn_rate: u128, get: u128) -> u128 {
+    let shown = amount_units.saturating_mul(ngn_rate) / 1_000_000 / 10_000 * 10_000;
+    shown.saturating_sub(get)
+}
 fn decimal(micros: u128) -> String {
     format!("{}.{:02}", micros / 1_000_000, micros % 1_000_000 / 10_000)
 }
@@ -950,6 +955,14 @@ pub(super) async fn quote_to(
                 return Err(conflict(ARC_BANK));
             }
             let (get, fee, _) = bank_amount(&state, &link).await?;
+            // The gift as the page shows it (to the cent), less what the bank gets: the two lines
+            // add up to the gift, rate difference and all.
+            let fee = if link.currency == "NGN" {
+                let rate = app_balance::fx_rate("NGN").await?;
+                shown_fee(link.amount_units, rate, get)
+            } else {
+                fee
+            };
             json!({
                 "to":{"type":"bank","name":payout.holder(),"bank":payout.bank(),"label":payout.label},
                 "get":{"amount":decimal(get),"currency":"NGN"},
@@ -1386,6 +1399,16 @@ mod tests {
         done.settled = true;
         assert_eq!(public_state(&done, 50), "claimed");
         assert_eq!(public_state(&link("cancelled", 10), 5), "cancelled");
+    }
+
+    #[test]
+    fn a_bank_claims_lines_add_up_to_the_gift() {
+        // ₦199.99 shown at ₦1,500/$; the bank gets ₦179.04: the fee line is the rest.
+        let units = 133_327; // $0.133327 → ₦199.99 shown
+        let fee = shown_fee(units, 1_500_000_000, 179_040_000);
+        assert_eq!(decimal(fee), "20.95");
+        assert_eq!(decimal(179_040_000 + fee), "199.99");
+        assert_eq!(shown_fee(units, 1_500_000_000, 250_000_000), 0);
     }
 
     #[tokio::test]
