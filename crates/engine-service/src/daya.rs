@@ -214,6 +214,25 @@ fn not_ready() -> ApiError {
         "Bank transfers aren't available yet.".into(),
     )
 }
+// An account lookup Daya refused. "Could not resolve account number" and "Invalid bank code" mean
+// no such account. A 502 with "failed to resolve account" (INTEGRATION_FAILED) is the bank's own
+// lookup not answering for this number: Daya is up, so it isn't "busy", and nobody's name is
+// confirmed. Everything else is Daya itself.
+fn resolve_failure(f: Failure) -> Result<Option<String>, ApiError> {
+    if matches!(f.status, 400 | 404 | 422) {
+        return Ok(None);
+    }
+    let unconfirmed = f.code.eq_ignore_ascii_case("integration_failed")
+        || f.message.to_ascii_lowercase().contains("resolve account");
+    if f.status == 502 && unconfirmed {
+        return Err((
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "This bank couldn't confirm the account. Check the number or choose another bank."
+                .into(),
+        ));
+    }
+    Err(f.api())
+}
 fn internal(error: impl std::fmt::Display) -> ApiError {
     eprintln!("daya: {error}");
     busy()
@@ -475,9 +494,7 @@ impl DayaState {
                 .map(str::trim)
                 .filter(|n| !n.is_empty())
                 .map(str::to_owned),
-            // "Could not resolve account number", "Invalid bank code": no such account.
-            Err(f) if f.status == 400 || f.status == 404 || f.status == 422 => None,
-            Err(f) => return Err(f.api()),
+            Err(f) => resolve_failure(f)?,
         };
         self.names
             .lock()
@@ -2201,6 +2218,31 @@ pub(super) fn format_time(ms: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_bank_that_cant_confirm_an_account_isnt_called_busy() {
+        let failure = |status: u16, code: &str, message: &str| super::Failure {
+            status,
+            code: code.into(),
+            message: message.into(),
+            request_id: String::new(),
+        };
+        assert_eq!(
+            super::resolve_failure(failure(400, "", "Could not resolve account number")).unwrap(),
+            None
+        );
+        let (status, message) = super::resolve_failure(failure(
+            502,
+            "INTEGRATION_FAILED",
+            "failed to resolve account",
+        ))
+        .unwrap_err();
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
+        assert!(message.starts_with("This bank couldn't confirm the account"));
+        // Daya itself down is still "busy".
+        let (_, busy) = super::resolve_failure(failure(503, "", "unavailable")).unwrap_err();
+        assert!(busy.contains("busy"));
+    }
+
     #[test]
     fn health_names_a_key_by_its_last_four_characters_only() {
         assert_eq!(
