@@ -26,6 +26,9 @@ pub(super) struct Receipt {
     deposit_address: Option<String>,
     #[serde(default)]
     deposit_memo: Option<String>,
+    // A cash link's escrow: which link this send made, so its page can show it again.
+    #[serde(default)]
+    pub(super) link_escrow: Option<String>,
 }
 impl Receipt {
     pub(super) fn plan(owner: &str, plan: &Value) -> Self {
@@ -63,6 +66,7 @@ impl Receipt {
             summary,
             deposit_address: None,
             deposit_memo: None,
+            link_escrow: None,
         }
     }
     pub(super) fn deposit(
@@ -221,7 +225,8 @@ impl Receipt {
         json!({"id":self.id,"intentId":self.intent_id,"kind":self.kind,"title":self.title,
             "symbol":self.symbol,"assetId":self.asset_id,"iconUrl":self.icon_url,
             "createdAtUnixMs":self.created_at_unix_ms,"state":state,"stage":stage,
-            "amount":amount,"txIds":self.tx_ids,"error":error,"summary":summary})
+            "amount":amount,"txIds":self.tx_ids,"error":error,"summary":summary,
+            "linkEscrow":self.link_escrow})
     }
 }
 // Every fee shows as one line (a one-time gas top-up keeps its own). Older receipts listed a
@@ -872,11 +877,25 @@ pub(super) async fn detail(
         .user_id;
     let currency = q.currency.as_deref().unwrap_or("NGN");
     markets::checked_currency(currency)?;
-    let rows = records(&state, &owner).await?;
-    let row = rows
+    let mut rows = records(&state, &owner).await?;
+    let at = rows
         .iter()
-        .find(|r| r.id == id)
+        .position(|r| r.id == id)
         .ok_or((StatusCode::NOT_FOUND, "transaction not found".into()))?;
+    // A link sent before receipts named their link: the owner's link made closest to it, kept.
+    if rows[at].kind == "cashlink" && rows[at].link_escrow.is_none() {
+        if let Ok(Some(escrow)) = state
+            .links
+            .nearest(&owner, rows[at].created_at_unix_ms)
+            .await
+        {
+            rows[at].link_escrow = Some(escrow);
+            if let Err(error) = state.history.put(&rows[at]).await {
+                eprintln!("could not keep a cash link on its receipt: {}", error.1);
+            }
+        }
+    }
+    let row = &rows[at];
     // Include a newly observed bank state in this response, not the next poll's response.
     // Unsigned drafts stay unsigned; provider reads cannot start a transfer.
     let bank = matches!(row.kind.as_str(), "onramp" | "offramp");
