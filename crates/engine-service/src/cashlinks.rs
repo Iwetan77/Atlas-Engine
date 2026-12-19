@@ -908,8 +908,7 @@ fn decimal(micros: u128) -> String {
     format!("{}.{:02}", micros / 1_000_000, micros % 1_000_000 / 10_000)
 }
 
-// What the bank gets for the gift at Daya's rate now, and Daya's fee: (naira, fee, rate). The
-// unspent claim reserve arrives too, so the bank gets at least this.
+// What the bank gets for the gift alone at Daya's rate now, and Daya's fee: (naira, fee, rate).
 async fn bank_amount(state: &AppState, link: &Link) -> Result<(u128, u128, u128), ApiError> {
     state
         .daya
@@ -918,6 +917,43 @@ async fn bank_amount(state: &AppState, link: &Link) -> Result<(u128, u128, u128)
         .ok_or_else(|| {
             conflict("This link is under the smallest bank payout. Claim it to an @handle instead.")
         })
+}
+
+// What reaches the bank's one-time address: the escrow's whole balance less Relay's fee, so the
+// unspent claim reserve arrives too. The gift alone when Relay can't price it now.
+fn arriving(gift: u128, held: u128, quote: Option<(u128, u128)>) -> u128 {
+    match quote {
+        Some((amount_in, amount_out)) if amount_in == held => amount_out.max(gift),
+        _ => gift,
+    }
+}
+// Only for pricing: Relay's fee for moving the escrow's balance doesn't depend on who gets it.
+const QUOTE_RECIPIENT: &str = "0x000000000000000000000000000000000000dEaD";
+async fn bank_quote(state: &AppState, link: &Link) -> Result<(u128, u128, u128), ApiError> {
+    let held = state
+        .markets
+        .base
+        .balance_of(engine_execution::swaps::uniswap::BASE_USDC, &link.escrow)
+        .await
+        .unwrap_or(0);
+    let quote = if held > link.amount_units {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(6),
+            state
+                .relay_link
+                .base_to_base_all(&link.escrow, QUOTE_RECIPIENT, held),
+        )
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .map(|q| (q.amount_in_units, q.amount_out_units))
+    } else {
+        None
+    };
+    let usdc = arriving(link.amount_units, held, quote);
+    state.daya.payout_from(usdc).await?.ok_or_else(|| {
+        conflict("This link is under the smallest bank payout. Claim it to an @handle instead.")
+    })
 }
 
 // POST /v1/cashlinks/{id}/banks { secret } → { banks }
@@ -954,7 +990,7 @@ pub(super) async fn quote_to(
             if link.chain == "arc" {
                 return Err(conflict(ARC_BANK));
             }
-            let (get, fee, _) = bank_amount(&state, &link).await?;
+            let (get, fee, _) = bank_quote(&state, &link).await?;
             // The gift as the page shows it (to the cent), less what the bank gets: the two lines
             // add up to the gift, rate difference and all.
             let fee = if link.currency == "NGN" {
@@ -1409,6 +1445,25 @@ mod tests {
         assert_eq!(decimal(fee), "20.95");
         assert_eq!(decimal(179_040_000 + fee), "199.99");
         assert_eq!(shown_fee(units, 1_500_000_000, 250_000_000), 0);
+    }
+
+    #[test]
+    fn a_bank_quote_counts_the_unspent_reserve() {
+        // The link that paid ₦197.85: a $0.134943 gift, and what Relay delivers from the escrow.
+        assert_eq!(
+            arriving(134_943, 194_943, Some((194_943, 146_796))),
+            146_796
+        );
+        // Relay priced a different balance, or not at all: the gift, never less.
+        assert_eq!(
+            arriving(134_943, 194_943, Some((150_000, 146_796))),
+            134_943
+        );
+        assert_eq!(arriving(134_943, 194_943, None), 134_943);
+        assert_eq!(
+            arriving(134_943, 194_943, Some((194_943, 120_000))),
+            134_943
+        );
     }
 
     #[tokio::test]
