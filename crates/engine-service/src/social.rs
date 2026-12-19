@@ -1599,8 +1599,9 @@ pub(super) async fn execute_send(
     }
     let mut receipt = transactions::Receipt::plan(&owner, &plan.0);
     receipt.usdc_units = Some(quote.usdc_units.to_string());
-    if quote.link.is_some() {
+    if let Some((escrow, _, _)) = &quote.link {
         receipt.kind = "cashlink".into();
+        receipt.link_escrow = Some(escrow.clone());
     }
     if quote.bank.is_some() {
         receipt.kind = "offramp".into();

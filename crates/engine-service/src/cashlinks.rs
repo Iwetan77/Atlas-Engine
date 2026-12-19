@@ -154,6 +154,42 @@ impl LinkStore {
         })
     }
 
+    // The owner's link made closest to `at_ms`, within fifteen minutes: the link an older receipt,
+    // written before receipts named their link, was for.
+    pub(super) async fn nearest(
+        &self,
+        owner: &str,
+        at_ms: u64,
+    ) -> Result<Option<String>, ApiError> {
+        if at_ms == 0 {
+            return Ok(None);
+        }
+        let links: Vec<Link> = if let Some(pg) = &self.postgres {
+            pg.query(
+                "SELECT payload FROM atlas_cashlinks WHERE owner=$1",
+                &[&owner],
+            )
+            .await
+            .map_err(internal)?
+            .iter()
+            .filter_map(|r| serde_json::from_str(r.get::<_, &str>("payload")).ok())
+            .collect()
+        } else {
+            let memory = self.memory.lock().map_err(internal)?;
+            memory
+                .values()
+                .filter(|l| l.owner == owner)
+                .cloned()
+                .collect()
+        };
+        Ok(links
+            .into_iter()
+            .map(|l| (l.created_ms.abs_diff(at_ms), l.escrow))
+            .filter(|(gap, _)| *gap <= 15 * 60 * 1000)
+            .min_by_key(|(gap, _)| *gap)
+            .map(|(_, escrow)| escrow))
+    }
+
     // A new link; false if one already uses this escrow.
     pub(super) async fn insert(&self, link: &Link) -> Result<bool, ApiError> {
         let payload = serde_json::to_string(link).map_err(internal)?;
@@ -1350,6 +1386,40 @@ mod tests {
         done.settled = true;
         assert_eq!(public_state(&done, 50), "claimed");
         assert_eq!(public_state(&link("cancelled", 10), 5), "cancelled");
+    }
+
+    #[tokio::test]
+    async fn an_older_receipt_finds_the_link_it_made() {
+        let store = LinkStore {
+            postgres: None,
+            memory: Arc::new(Mutex::new(HashMap::new())),
+        };
+        let mut first = link("open", u64::MAX);
+        first.created_ms = 1_000_000;
+        let mut second = link("open", u64::MAX);
+        second.escrow = "0x00000000000000000000000000000000000000b2".into();
+        second.created_ms = 1_000_000 + 10 * 60 * 1000;
+        store.insert(&first).await.unwrap();
+        store.insert(&second).await.unwrap();
+        let near = |at| store.nearest(&first.owner, at);
+        assert_eq!(
+            near(1_000_000 + 60_000).await.unwrap(),
+            Some(first.escrow.clone())
+        );
+        assert_eq!(
+            near(second.created_ms + 1).await.unwrap(),
+            Some(second.escrow.clone())
+        );
+        // Too far from any link, someone else's, or a receipt with no time: none.
+        assert_eq!(
+            near(second.created_ms + 16 * 60 * 1000).await.unwrap(),
+            None
+        );
+        assert_eq!(
+            store.nearest("did:privy:other", 1_000_000).await.unwrap(),
+            None
+        );
+        assert_eq!(near(0).await.unwrap(), None);
     }
 
     #[tokio::test]
