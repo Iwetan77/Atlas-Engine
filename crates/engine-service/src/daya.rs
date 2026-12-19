@@ -757,7 +757,7 @@ impl DayaState {
             return Err(not_ready());
         }
         let (rate, fees) = tokio::try_join!(self.rate("SELL"), self.fees())?;
-        Ok(largest_payout(
+        Ok(largest_payout_kobo(
             usdc,
             rate.ngn_per_usdc,
             &fees,
@@ -2014,20 +2014,30 @@ pub(super) async fn favorite(
 // The most whole naira (micros) `usdc` units pay a bank after Daya's fee, at `ngn_per_usdc`; None
 // under the smallest payout (`min`).
 fn largest_payout(usdc: u128, ngn_per_usdc: u128, fees: &Fees, min: u128) -> Option<u128> {
+    largest_payout_in(usdc, ngn_per_usdc, fees, min, 1_000_000)
+}
+// The same to the kobo: what an Atlas Link's whole balance, sent to Daya's address, pays the bank.
+fn largest_payout_kobo(usdc: u128, ngn_per_usdc: u128, fees: &Fees, min: u128) -> Option<u128> {
+    largest_payout_in(usdc, ngn_per_usdc, fees, min, 10_000)
+}
+fn largest_payout_in(
+    usdc: u128,
+    ngn_per_usdc: u128,
+    fees: &Fees,
+    min: u128,
+    step: u128,
+) -> Option<u128> {
     let fits = |ngn: u128| payout_usdc(ngn + fees.payout(ngn), ngn_per_usdc) <= usdc;
-    let (mut low, mut high) = (
-        0u128,
-        usdc.saturating_mul(ngn_per_usdc) / 1_000_000 / 1_000_000,
-    );
+    let (mut low, mut high) = (0u128, usdc.saturating_mul(ngn_per_usdc) / 1_000_000 / step);
     while low < high {
         let mid = (low + high).div_ceil(2);
-        if fits(mid * 1_000_000) {
+        if fits(mid * step) {
             low = mid;
         } else {
             high = mid - 1;
         }
     }
-    let best = low * 1_000_000;
+    let best = low * step;
     (best >= min && fits(best)).then_some(best)
 }
 fn payout_usdc(ngn: u128, ngn_per_usdc: u128) -> u128 {
@@ -2488,6 +2498,12 @@ mod tests {
         assert!(payout_usdc(best + 1_000_000 + fees.payout(best + 1_000_000), rate) > 118_500);
         // Under the smallest payout: nothing to offer.
         assert_eq!(largest_payout(50_000, rate, &fees, 100_000_000), None);
+        // A link pays to the kobo: $0.1185 is ₦140.45 after the ₦20 fee, not ₦140.
+        let kobo = largest_payout_kobo(118_500, rate, &fees, 100_000_000).unwrap();
+        assert_eq!(kobo % 10_000, 0);
+        assert!(kobo > best && kobo < best + 1_000_000);
+        assert!(payout_usdc(kobo + fees.payout(kobo), rate) <= 118_500);
+        assert!(payout_usdc(kobo + 10_000 + fees.payout(kobo + 10_000), rate) > 118_500);
     }
 
     #[test]
