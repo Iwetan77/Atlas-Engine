@@ -19,10 +19,12 @@ export function units(value){const v=String(value);if(!/^\d+(\.\d{1,6})?$/.test(
  const [a,b='']=v.split('.');return BigInt(a)*1000000n+BigInt(b.padEnd(6,'0'));}
 export const decimal=n=>{n=BigInt(n);return (n/1000000n)+'.'+(n%1000000n).toString().padStart(6,'0');};
 export const configured=()=>['POLYMARKET_BUILDER_API_KEY','POLYMARKET_BUILDER_SECRET','POLYMARKET_BUILDER_PASSPHRASE'].every(k=>Boolean(process.env[k]?.trim()));
-export async function request(service,path,body,headers={}){
+// A person is waiting on most requests, so they give up after 12 seconds; a background refresh may
+// wait longer.
+export async function request(service,path,body,headers={},{timeoutMs=12000}={}){
  let response;try{response=await fetch(URLS[service]+path,{method:body===undefined?'GET':'POST',
   headers:{'User-Agent':'Mozilla/5.0 Atlas',Accept:'application/json',...(body===undefined?{}:{'Content-Type':'application/json'}),...headers},
-  body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(12000)});}
+  body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(timeoutMs)});}
  catch{throw new Error('Polymarket did not answer. Check activity before trying again.');}
  const result=await response.json().catch(()=>null);
  if(!response.ok){const e=new Error('Polymarket returned '+response.status+': '+String(result?.errorMsg??result?.error??result?.message??'unavailable').slice(0,160));e.status=response.status;throw e;}
@@ -142,7 +144,58 @@ export async function markets({q='',offset=0,topic='',country=null}={}){
  const key=topic+'|'+region(country)+'|'+(country??'')+'|'+offset;
  return shared(topicLists,topicLoading,key,()=>topicList(topic,offset,country));
 }
+// Topic lists, kept. Polymarket takes 5 to 30 seconds to send one (Football's is 6 MB, mostly
+// "More Markets" side events and rules text no card shows): longer than anyone should wait, and longer
+// than the engine waits, so the first tap on Football failed and the second worked (2026-12-20). Each
+// list is kept trimmed to what a card needs and refreshed in the background one at a time; chips and
+// For you are drawn from the kept copy at once. Only a list never read since the bridge started is
+// waited for.
+export const KEPT_TAGS=['','soccer','crypto','epl','africa','nigeria','politics','economy','bitcoin','elections','fed-rates','ai','tech','geopolitics','pop-culture'];
+const kept=new Map(),keeping=new Map();
+const KEEP_FRESH=2*60000,KEEP_LONGEST=6*60*60000,KEEP_WAIT=45000;
+const listPath=tag=>'/events?closed=false&active=true&order=volume24hr&ascending=false&limit='+(tag?'30&tag_slug='+tag:'60');
+// What eventView, marketView and the ranking read, and nothing else.
+export function slimEvent(e){
+ if(!e||/more markets$/i.test(e.title??''))return null;
+ const markets=(e.markets??[]).filter(m=>m?.active===true&&m.closed===false&&m.acceptingOrders===true&&!sideBet(m)).map(m=>({
+  id:m.id,conditionId:m.conditionId,question:m.question,groupItemTitle:m.groupItemTitle,icon:m.icon||m.image||e.icon||e.image,
+  endDate:m.endDate,volumeNum:m.volumeNum,volume:m.volume,closed:m.closed,active:m.active,acceptingOrders:m.acceptingOrders,
+  outcomes:m.outcomes,outcomePrices:m.outcomePrices,clobTokenIds:m.clobTokenIds,negRisk:m.negRisk,sportsMarketType:m.sportsMarketType}));
+ if(!markets.length)return null;
+ return {id:e.id,title:e.title,icon:e.icon,image:e.image,endDate:e.endDate,volume24hr:e.volume24hr,
+  tags:(e.tags??[]).map(t=>({label:t?.label,slug:t?.slug})),markets};
+}
+function keepList(tag){
+ if(!keeping.has(tag))keeping.set(tag,request('gamma',listPath(tag),undefined,{},{timeoutMs:KEEP_WAIT})
+  .then(raw=>{const events=(Array.isArray(raw)?raw:[]).map(slimEvent).filter(Boolean);kept.set(tag,{at:Date.now(),events});return events;})
+  .finally(()=>keeping.delete(tag)));
+ return keeping.get(tag);
+}
+export async function keptList(tag){
+ const held=kept.get(tag),age=held?Date.now()-held.at:Infinity;
+ if(age<KEEP_FRESH)return held.events;
+ if(age<KEEP_LONGEST){keepList(tag).catch(()=>{});return held.events;}
+ return keepList(tag);
+}
+// Every kept list refreshed in turn, one at a time, for as long as the bridge runs.
+export function keepListsWarm({every=3*60000}={}){
+ let running=false;
+ const round=async()=>{
+  if(running)return;running=true;
+  try{for(const tag of KEPT_TAGS){
+   const held=kept.get(tag);if(held&&Date.now()-held.at<every/2)continue;
+   await keepList(tag).catch(e=>console.warn('predictions list '+(tag||'top')+': '+e.message));
+  }}finally{running=false;}
+ };
+ void round();
+ const timer=setInterval(round,every);timer.unref?.();
+ return ()=>clearInterval(timer);
+}
 async function topicList(topic,offset,country){
+ if(topic&&offset===0){
+  const events=rank(await keptList(topic),country).map(({event,topic:t})=>{try{return eventView(event,t);}catch{return null;}}).filter(Boolean);
+  return {markets:[],events,nextOffset:null};
+ }
  const [raw,found]=await Promise.all([
   topic?[]:request('gamma','/markets?closed=false&active=true&limit=30&order=volume24hr&ascending=false&offset='+offset),
   request('gamma','/events?closed=false&active=true&order=volume24hr&ascending=false&limit=30&offset='+offset+(topic?'&tag_slug='+topic:''))
@@ -191,8 +244,7 @@ export async function feed({country=null}={}){
  return fresh;
 }
 async function buildFeed(where,country){
- const list=tag=>request('gamma','/events?closed=false&active=true&order=volume24hr&ascending=false&limit='+(tag?'15&tag_slug='+tag:'60'));
- const [main,...local]=await Promise.allSettled([list(null),...LOCAL_TAGS[where].map(list)]);
+ const [main,...local]=await Promise.allSettled([keptList(''),...LOCAL_TAGS[where].map(keptList)]);
  if(main.status!=='fulfilled')throw main.reason;
  const byId=new Map();
  for(const r of [main,...local])if(r.status==='fulfilled')for(const e of r.value??[])if(e?.id&&!byId.has(String(e.id)))byId.set(String(e.id),e);
