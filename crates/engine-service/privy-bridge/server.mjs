@@ -1,5 +1,5 @@
 import {notificationKeys,sendWebNotification} from './notifications.mjs';
-import {handle as predictions,availability as predictionAvailability,readOnly as predictionRead,READ_ROUTES as predictionReads} from './polymarket.mjs';
+import {keepListsWarm,handle as predictions,availability as predictionAvailability,readOnly as predictionRead,READ_ROUTES as predictionReads} from './polymarket.mjs';
 function approvalFailure(error,fallback){const reason=error.message??fallback;return error.maybeSent||error.sent?.length?reason:reason+'; nothing was sent';}
 import {DeviceApprovals,deviceSign} from './device-approval.mjs';
 import {coinBalance,walletBalances} from './sui-swap.mjs';
@@ -548,4 +548,6 @@ const server = createServer(async (request, response) => {
   }
 });
 server.listen(port, '127.0.0.1');
+// Predictions' topic lists are kept ready, so nobody waits on Polymarket for them.
+keepListsWarm();
 keepRefWarm();
