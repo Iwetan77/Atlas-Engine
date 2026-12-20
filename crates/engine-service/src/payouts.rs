@@ -229,6 +229,16 @@ const COUNTRIES: &[Country] = &[
         name: "United Kingdom",
         currency: "GBP",
     },
+    Country {
+        code: "AR",
+        name: "Argentina",
+        currency: "ARS",
+    },
+    Country {
+        code: "CO",
+        name: "Colombia",
+        currency: "COP",
+    },
 ];
 
 fn country(code: &str) -> Option<&'static Country> {

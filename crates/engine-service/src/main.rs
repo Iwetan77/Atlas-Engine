@@ -675,7 +675,7 @@ fn cors_origins(configured: &str) -> Result<Vec<HeaderValue>, Box<dyn std::error
 
 // Display currencies Atlas prices in, each with the symbol messages show before an amount. FX comes
 // from Frankfurter with Coinbase as the fallback (both quote every one of these).
-pub(crate) const CURRENCY_SYMBOLS: [(&str, &str); 36] = [
+pub(crate) const CURRENCY_SYMBOLS: [(&str, &str); 38] = [
     ("USD", "$"),
     ("NGN", "₦"),
     ("EUR", "€"),
@@ -703,6 +703,8 @@ pub(crate) const CURRENCY_SYMBOLS: [(&str, &str); 36] = [
     ("HKD", "HK$"),
     ("BRL", "R$"),
     ("MXN", "MX$"),
+    ("ARS", "AR$"),
+    ("COP", "COL$"),
     ("EGP", "E£"),
     ("MAD", "MAD "),
     ("XOF", "CFA "),
@@ -713,10 +715,10 @@ pub(crate) const CURRENCY_SYMBOLS: [(&str, &str); 36] = [
     ("ZMW", "K "),
     ("ETB", "Br "),
 ];
-pub(crate) const DISPLAY_CURRENCIES: [&str; 36] = {
-    let mut out = [""; 36];
+pub(crate) const DISPLAY_CURRENCIES: [&str; 38] = {
+    let mut out = [""; 38];
     let mut i = 0;
-    while i < 36 {
+    while i < 38 {
         out[i] = CURRENCY_SYMBOLS[i].0;
         i += 1;
     }

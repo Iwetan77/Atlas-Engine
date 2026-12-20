@@ -151,6 +151,14 @@ pub const OTHER_COINS: &[Coin] = &[
         factory: UNI_ROUTER,
         decimals: 18,
     },
+    // Ripio's Argentine peso. Its USDT pool (0.01%) held about 85.5M wARS and 53k USDT on 2026-12-20.
+    Coin {
+        currency: "ARS",
+        symbol: "wARS",
+        token: "0x0dc4f92879b7670e5f4e4e6e3c801d229129d90d",
+        factory: UNI_ROUTER,
+        decimals: 18,
+    },
 ];
 
 pub fn coin(currency: &str) -> Option<Coin> {
@@ -486,6 +494,42 @@ mod tests {
         let usdc = mento.usdc_for(&gbp, 100 * 10u128.pow(18)).await.unwrap();
         println!("£100 needs {} USDC", usdc as f64 / 1e6);
         assert!((120_000_000..150_000_000).contains(&usdc));
+    }
+
+    // Live: `cargo test -p engine-execution live_peso -- --ignored`. Reads Celo; sends nothing.
+    #[tokio::test]
+    #[ignore]
+    async fn live_peso_quotes() {
+        let mento = MentoClient::new(None).unwrap();
+        for (currency, amount, range) in [
+            ("ARS", 100_000u128, 40_000_000..90_000_000u128),
+            ("COP", 200_000, 40_000_000..80_000_000),
+        ] {
+            let c = coin(currency).unwrap();
+            match mento.usdc_for(&c, amount * 10u128.pow(18)).await {
+                Ok(usdc) => {
+                    println!("{amount} {currency} needs {} USDC", usdc as f64 / 1e6);
+                    assert!(range.contains(&usdc), "{currency}");
+                }
+                // Mento's oracle rates (COPm's) pause on weekends; Uniswap's pool doesn't.
+                Err(MentoError::Closed) if !c.on_uniswap() => {
+                    println!("{currency}: closed for the weekend")
+                }
+                Err(error) => panic!("{currency}: {error}"),
+            }
+        }
+    }
+
+    #[test]
+    fn argentina_pays_in_wars_on_uniswap_and_colombia_in_copm_on_mento() {
+        let ars = coin("ARS").unwrap();
+        assert!(ars.on_uniswap() && ars.symbol == "wARS");
+        // USDC → USDT → wARS, both at 0.01%, as the pound goes.
+        assert!(uniswap_path(&ars).starts_with(&CELO_USDC[2..]));
+        assert!(uniswap_path(&ars).ends_with(&ars.token[2..]));
+        let cop = coin("COP").unwrap();
+        assert_eq!(cop.symbol, "COPm");
+        assert_eq!(route(&cop)[1], (USDM, cop.token, ORACLE_FACTORY));
     }
 
     #[test]
