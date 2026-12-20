@@ -1,4 +1,5 @@
-//! Pay out: Nigeria to a bank (Daya, in social.rs); other countries in their own stablecoin on Celo.
+//! Pay out: Nigeria to a bank (Daya, in social.rs); other countries in their own stablecoin on Celo,
+//! or in USDT there for wallets that hold dollars (MiniPay and others).
 //!
 //! A payout abroad is one gasless authorization from Spendable. Relay carries the USDC to Celo, and
 //! its receiver there swaps it through Mento straight into the recipient's wallet. The fee is
@@ -309,6 +310,9 @@ pub(super) async fn countries() -> Json<Value> {
         "code": c.code, "name": c.name, "currency": c.currency,
         "to": if c.code == "NG" { "bank" } else { "wallet" },
         "coin": mento::coin(c.currency).filter(|_| c.code != "NG").map(|coin| coin.symbol),
+        "coins": if c.code == "NG" { Vec::new() } else {
+            mento::coin(c.currency).into_iter().chain([mento::USDT]).map(|coin| coin.symbol).collect()
+        },
     })).collect::<Vec<_>>()}))
 }
 
@@ -321,7 +325,10 @@ pub(super) struct PayoutRequest {
     // Someone on Atlas, instead of an address: paid at their own Celo address.
     #[serde(default)]
     handle: Option<String>,
-    // What the recipient gets, in their country's currency.
+    // "USDT" for dollars; otherwise their country's own coin.
+    #[serde(default)]
+    coin: Option<String>,
+    // What the recipient gets: in their country's currency, or in dollars for USDT.
     amount: markets::Money,
     // The user's own display currency, for the fee and what leaves their balance.
     display_currency: String,
@@ -346,9 +353,14 @@ pub(super) async fn quote(
         .map(str::trim)
         .filter(|h| !h.is_empty());
     // A wallet in Nigeria is paid at a bank; someone on Atlas can hold naira as NGNm.
-    let coin = mento::coin(place.currency)
-        .filter(|_| place.code != "NG" || handle.is_some())
-        .ok_or_else(|| bad("Nigeria pays out to a bank"))?;
+    let coin = match req.coin.as_deref() {
+        Some("USDT") => Some(mento::USDT),
+        None | Some("") => mento::coin(place.currency),
+        Some(_) => return Err(bad("unknown coin")),
+    }
+    .filter(|_| place.code != "NG" || handle.is_some())
+    .ok_or_else(|| bad("Nigeria pays out to a bank"))?;
+    let unit = unit_of(place, &coin);
     let (address, handle) = match handle {
         // Someone on Atlas couldn't move this coin on from their wallet (Celo won't take it for fees).
         Some(_) if coin.on_uniswap() => {
@@ -377,11 +389,8 @@ pub(super) async fn quote(
     if address.eq_ignore_ascii_case(&wallet) {
         return Err(bad("That's your own Atlas wallet."));
     }
-    if req.amount.currency != place.currency {
-        return Err(bad(&format!(
-            "Amounts to {} are in {}",
-            place.name, place.currency
-        )));
+    if req.amount.currency != unit {
+        return Err(bad(&format!("Amounts in {} are in {unit}", coin.symbol)));
     }
     let currency = req.display_currency.clone();
     markets::checked_currency(&currency)?;
@@ -450,11 +459,11 @@ pub(super) async fn quote(
         "country": place.code,
         "address": address,
         "handle": handle,
-        "receive": {"amount": markets::format_units(micros(&coin, want), 6), "currency": place.currency},
+        "receive": {"amount": markets::format_units(micros(&coin, want), 6), "currency": unit},
         "coin": coin.symbol,
         "fee": money(fee, &currency, rate),
         "send": money(send, &currency, rate),
-        "rate": rate_text(place.currency, micros(&coin, want), usdc),
+        "rate": rate_text(&coin, unit, micros(&coin, want), usdc),
         "eta": "About a minute",
         "expiresAtUnixMs": expires,
     })))
@@ -465,11 +474,21 @@ fn micros(coin: &Coin, units: u128) -> u128 {
     units / 10u128.pow(coin.decimals.saturating_sub(6))
 }
 
-// "1 USD = 129.10 KES", from what the swap pays (in micros) for the USDC it gets.
-fn rate_text(currency: &str, micros: u128, usdc: u128) -> String {
+// What the recipient gets is counted in: their currency, or dollars for USDT.
+fn unit_of(place: &Country, coin: &Coin) -> &'static str {
+    if coin.currency == "USD" {
+        "USD"
+    } else {
+        place.currency
+    }
+}
+
+// "1 USD = 129.10 KES" or "1 USD = 1.00 USDT", from what the swap pays (in micros) for the USDC it gets.
+fn rate_text(coin: &Coin, unit: &str, micros: u128, usdc: u128) -> String {
     let per_dollar = micros * 1_000_000 / usdc.max(1);
+    let label = if unit == "USD" { coin.symbol } else { unit };
     format!(
-        "1 USD = {} {currency}",
+        "1 USD = {} {label}",
         markets::format_units(per_dollar, 6)
             .split_once('.')
             .map_or_else(
@@ -517,13 +536,19 @@ pub(super) async fn execute(
     )
     .await?;
     let get = markets::format_units(micros(&quote.coin, quote.want), 6);
+    let unit = unit_of(place, &quote.coin);
+    let named = if unit == "USD" {
+        quote.coin.symbol
+    } else {
+        unit
+    };
     let summary = vec![
         json!({"label":"To","value":quote.handle.clone().unwrap_or_else(|| near_intents::short_address(&quote.address))}),
         json!({"label":"Country","value":place.name}),
-        json!({"label":"They get","value":format!("{} {}", money_text(&get), place.currency)}),
+        json!({"label":"They get","value":format!("{} {named}", money_text(&get))}),
         json!({"label":"Fee","value":markets::say_money(fee, &quote.currency, rate)}),
         json!({"label":"You pay","value":markets::say_money(total, &quote.currency, rate)}),
-        json!({"label":"Rate","value":rate_text(place.currency, quote.want, quote.usdc)}),
+        json!({"label":"Rate","value":rate_text(&quote.coin, unit, micros(&quote.coin, quote.want), quote.usdc)}),
     ];
     let plan = json!({"intentId":intent_id,"kind":"withdraw","summary":summary,
         "transactions":transactions,"expiresAtUnixMs":now() + 120_000});
@@ -531,7 +556,7 @@ pub(super) async fn execute(
     receipt.symbol = quote.coin.symbol.into();
     receipt.usdc_units = Some(total.to_string());
     receipt.title = match &quote.handle {
-        Some(handle) => format!("Sent {} to {handle}", place.currency),
+        Some(handle) => format!("Sent {named} to {handle}"),
         None => format!("Paid out to {}", place.name),
     };
     state.history.put(&receipt).await?;
@@ -573,10 +598,31 @@ mod tests {
         assert_eq!(money_text("999.5"), "999.50");
         assert_eq!(money_text("1000000"), "1,000,000.00");
         // 1,291 KES for 10 USDC.
+        let kes = mento::coin("KES").unwrap();
         assert_eq!(
-            rate_text("KES", 1_291 * 1_000_000, 10_000_000),
+            rate_text(&kes, "KES", 1_291 * 1_000_000, 10_000_000),
             "1 USD = 129.10 KES"
         );
+        // 10 USDT for 10.02 USDC: counted in dollars, named as the coin.
+        assert_eq!(
+            rate_text(&mento::USDT, "USD", 10_000_000, 10_020_000),
+            "1 USD = 0.99 USDT"
+        );
+        assert_eq!(unit_of(country("KE").unwrap(), &mento::USDT), "USD");
+        assert_eq!(unit_of(country("KE").unwrap(), &kes), "KES");
+        assert_eq!(micros(&kes, 5 * 10u128.pow(18)), 5_000_000);
+        assert_eq!(micros(&mento::USDT, 5_000_000), 5_000_000);
+    }
+
+    #[tokio::test]
+    async fn every_wallet_country_offers_its_own_coin_and_usdt() {
+        let list = countries().await.0;
+        let rows = list["countries"].as_array().unwrap();
+        assert_eq!(rows[0]["coins"], json!([]));
+        let kenya = rows.iter().find(|c| c["code"] == "KE").unwrap();
+        assert_eq!(kenya["coins"], json!(["KESm", "USDT"]));
+        let uk = rows.iter().find(|c| c["code"] == "GB").unwrap();
+        assert_eq!(uk["coins"], json!(["VGBP", "USDT"]));
     }
 
     #[test]
