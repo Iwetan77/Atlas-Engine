@@ -161,6 +161,16 @@ pub const OTHER_COINS: &[Coin] = &[
     },
 ];
 
+/// Tether's dollar on Celo, for wallets that hold dollars (MiniPay and others). It comes from USDm
+/// through Mento's stable pool, which stays open on weekends (100 USDC gave 100.04 USDT on a Sunday).
+pub const USDT: Coin = Coin {
+    currency: "USD",
+    symbol: "USDT",
+    token: CELO_USDT,
+    factory: POOL_FACTORY,
+    decimals: 6,
+};
+
 pub fn coin(currency: &str) -> Option<Coin> {
     COINS
         .iter()
@@ -530,6 +540,30 @@ mod tests {
         let cop = coin("COP").unwrap();
         assert_eq!(cop.symbol, "COPm");
         assert_eq!(route(&cop)[1], (USDM, cop.token, ORACLE_FACTORY));
+    }
+
+    // Live: `cargo test -p engine-execution live_usdt -- --ignored`. Reads Celo; sends nothing.
+    #[tokio::test]
+    #[ignore]
+    async fn live_usdt_quote() {
+        let mento = MentoClient::new(None).unwrap();
+        let usdc = mento.usdc_for(&USDT, 50_000_000).await.unwrap();
+        println!("50 USDT needs {} USDC", usdc as f64 / 1e6);
+        assert!((49_000_000..51_500_000).contains(&usdc));
+    }
+
+    #[test]
+    fn usdt_comes_from_usdm_in_the_stable_pool() {
+        assert_eq!(
+            route(&USDT),
+            [
+                (CELO_USDC, USDM, POOL_FACTORY),
+                (USDM, CELO_USDT, POOL_FACTORY)
+            ]
+        );
+        assert!(!USDT.on_uniswap());
+        // Never anyone's local coin.
+        assert_eq!(coin("USD"), None);
     }
 
     #[test]
