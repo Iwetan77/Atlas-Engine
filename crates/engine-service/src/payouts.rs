@@ -254,7 +254,7 @@ struct PayoutQuote {
     owner: String,
     wallet: String,
     address: String,
-    // Paid to someone on Atlas by handle: "@ada". Their coin lands at their own Celo address.
+    // Set by older apps paying someone on Atlas ("@ada"); refused, since they're paid with Send.
     handle: Option<String>,
     country: &'static str,
     coin: Coin,
@@ -322,7 +322,7 @@ pub(super) struct PayoutRequest {
     country: String,
     #[serde(default)]
     address: String,
-    // Someone on Atlas, instead of an address: paid at their own Celo address.
+    // Sent by older apps for someone on Atlas; refused (they're paid with Send).
     #[serde(default)]
     handle: Option<String>,
     // "USDT" for dollars; otherwise their country's own coin.
@@ -362,24 +362,10 @@ pub(super) async fn quote(
     .ok_or_else(|| bad("Nigeria pays out to a bank"))?;
     let unit = unit_of(place, &coin);
     let (address, handle) = match handle {
-        // Someone on Atlas couldn't move this coin on from their wallet (Celo won't take it for fees).
-        Some(_) if coin.on_uniswap() => {
-            return Err(bad(&format!(
-                "For someone on Atlas in {}, use Send.",
-                place.name
-            )))
-        }
-        Some(handle) => {
-            let (id, handle, evm) = state.social.handle_wallet(handle).await?.ok_or((
-                StatusCode::NOT_FOUND,
-                "No one on Atlas has that handle.".into(),
-            ))?;
-            if id == user.user_id {
-                return Err(bad("That's you."));
-            }
-            (evm, Some(format!("@{handle}")))
-        }
-        None => (req.address.trim().to_owned(), None),
+        // Someone on Atlas is paid with Send: dollars in their Spendable, ready for anything, never a
+        // coin parked on Celo.
+        Some(_) => return Err(bad("For someone on Atlas, use Atlas Friends.")),
+        None => (req.address.trim().to_owned(), None::<String>),
     };
     if !markets::looks_like_evm_address(&address) {
         return Err(bad(

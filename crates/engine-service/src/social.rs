@@ -591,18 +591,6 @@ impl SocialState {
     pub(super) async fn user_of_handle(&self, handle: &str) -> Result<Option<String>, ApiError> {
         Ok(self.find_handle(handle).await?.map(|r| r.user_id))
     }
-    /// Who `handle` is ("@ada" or "ada"): their user id, handle and EVM wallet.
-    pub(super) async fn handle_wallet(
-        &self,
-        handle: &str,
-    ) -> Result<Option<(String, String, String)>, ApiError> {
-        let handle = handle.trim().trim_start_matches('@').to_ascii_lowercase();
-        Ok(self
-            .find_handle(&handle)
-            .await?
-            .map(|r| (r.user_id, r.handle, r.evm_wallet)))
-    }
-
     // An @handle's Base wallet and name, for claiming an Atlas Link to it: (handle, wallet, name).
     pub(super) async fn link_recipient(
         &self,
