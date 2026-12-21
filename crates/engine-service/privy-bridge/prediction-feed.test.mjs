@@ -48,3 +48,17 @@ test('an event keeps its tradeable main markets and drops spreads, totals and Mo
   assert.deepEqual(view.markets.map((m) => m.label), ['Chiefs']);
   assert.equal(eventView({id: 8, title: 'Chelsea vs Liverpool - More Markets', markets: [market(5, 'x')]}, 'football'), null);
 });
+test('a market knows its sport from the tags: soccer is football, Polymarket\'s football is American', async () => {
+  const {sportOf} = await import('./prediction-feed.mjs');
+  assert.equal(sportOf([{slug: 'nba', label: 'NBA'}, {slug: 'sports'}]), 'basketball');
+  assert.equal(sportOf(tag('WNBA', 'Basketball')), 'basketball');
+  assert.equal(sportOf(epl.tags), 'football');
+  assert.equal(sportOf([{slug: 'soccer'}, {slug: 'EPL'}]), 'football');
+  assert.equal(sportOf(nfl.tags), 'american-football');
+  assert.equal(sportOf([{slug: 'football', label: 'football'}, {slug: 'super-bowl'}]), 'american-football');
+  assert.equal(sportOf(naija.tags), null);
+  assert.equal(sportOf(undefined), null);
+  const event = {id: 9, title: 'Knicks vs. Cavaliers', tags: [{slug: 'nba'}], markets: [{id: '7', conditionId: '0x' + '1'.repeat(64), question: 'Knicks?',
+    outcomes: '["Yes","No"]', outcomePrices: '["0.6","0.4"]', clobTokenIds: '["1","2"]', active: true, closed: false, acceptingOrders: true}]};
+  assert.equal(eventView(event, 'us').markets[0].sport, 'basketball');
+});

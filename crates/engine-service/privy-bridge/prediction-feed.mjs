@@ -24,6 +24,21 @@ export function topicOf(event) {
   return 'other';
 }
 
+// The sport a market is played in, from Polymarket's own tags, for the slide to buy (a ball, a court):
+// "basketball", "football" (soccer) or "american-football"; null for anything else. Polymarket's own
+// "football" tag is the American game; the world's football is tagged "soccer".
+const SPORTS = [
+  ['football', /^(soccer|epl|premier[- ]league|ucl|champions[- ]league|uel|europa[- ]league|la[- ]liga|serie[- ]a|bundesliga|ligue[- ]1|mls|fifa[- ]world[- ]cup|world[- ]cup|afcon)$/i],
+  ['american-football', /^(nfl|cfb|ncaaf|football|american[- ]football|college[- ]football|super[- ]bowl)$/i],
+  ['basketball', /^(basketball|nba|wnba|ncaab|euroleague|college[- ]basketball)$/i],
+];
+export function sportOf(tags) {
+  const names = (Array.isArray(tags) ? tags : []).flatMap((t) => typeof t === 'string' ? [t] : [t?.slug, t?.label])
+    .filter((t) => typeof t === 'string').map((t) => t.trim());
+  for (const [sport, pattern] of SPORTS) if (names.some((t) => pattern.test(t))) return sport;
+  return null;
+}
+
 // How much a country's people care about each topic, 1 being neutral.
 const AFRICA = { africa: 2.4, football: 2.2, crypto: 1.8, tech: 1.3, culture: 1.1, world: 1, economy: 0.8, other: 0.8, esports: 0.5, us: 0.35 };
 const EUROPE = { football: 2, crypto: 1.4, tech: 1.2, world: 1.2, economy: 1.1, culture: 1, other: 0.9, us: 0.8, africa: 0.7, esports: 0.6 };

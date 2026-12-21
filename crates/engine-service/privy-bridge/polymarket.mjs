@@ -1,6 +1,6 @@
 // Pinned Polymarket contracts; every user signature comes from the phone.
 import {createHmac,randomUUID,randomBytes} from 'node:crypto';
-import {rank,region,topicOf,LOCAL_TAGS} from './prediction-feed.mjs';
+import {rank,region,sportOf,topicOf,LOCAL_TAGS} from './prediction-feed.mjs';
 import {encodeAbiParameters,encodeFunctionData,getCreate2Address,keccak256,toHex,concatHex,recoverTypedDataAddress,parseAbi,hashTypedData} from 'viem';
 export const C=Object.freeze({
  cash:'0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB',ctf:'0x4D97DCd97eC945f40cF65F87097ACe5EA0476045',
@@ -100,7 +100,9 @@ export function marketView(m){
  return {marketId:String(m.id),conditionId:m.conditionId,question:m.question,label:m.groupItemTitle||null,description:m.description??'',iconUrl:m.icon||m.image||m.events?.[0]?.icon||m.events?.[0]?.image||null,
   endDate:m.endDate??null,volumeUsd:String(m.volumeNum??m.volume??0),closed:m.closed===true,
   tradeable:m.active===true&&m.closed===false&&m.acceptingOrders===true,
-  outcomes:labels.map((label,i)=>({label,tokenId:ids[i],probability:String(prices[i])})),negRisk:m.negRisk===true};
+  outcomes:labels.map((label,i)=>({label,tokenId:ids[i],probability:String(prices[i])})),negRisk:m.negRisk===true,
+  // Its own tags on the market page (include_tag), else its event's.
+  sport:sportOf(m.tags??m.events?.[0]?.tags)};
 }
 // A search: its markets one by one (older apps), and the same as whole events, drawn like For you's (a
 // price question's ladder, a match's results). A topic chip (`topic`, Polymarket's own tag: "soccer"
@@ -223,7 +225,7 @@ const feeds=new Map();
 const sideBet=m=>/^(spread|o\/u)\b|: o\/u |both teams to score/i.test(m.question??'')||['spreads','totals'].includes(m.sportsMarketType);
 export function eventView(e,topic){
  if(/more markets$/i.test(e.title??''))return null;
- const all=(e.markets??[]).filter(m=>!sideBet(m)).map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable);
+ const all=(e.markets??[]).filter(m=>!sideBet(m)).map(m=>{try{return marketView({...m,tags:m.tags??e.tags});}catch{return null;}}).filter(m=>m?.tradeable);
  if(!all.length)return null;
  for(const m of all)knownMarkets.set(m.conditionId,m.marketId);
  const yes=m=>Number(m.outcomes[0]?.probability??0);
@@ -265,7 +267,7 @@ export async function eventOf(marketId){
  const held=eventsHeld.get(String(id));
  if(held&&Date.now()-held.at<60000)return held.value;
  const raw=await request('gamma','/events/'+id);
- const all=(raw?.markets??[]).filter(m=>!sideBet(m)).map(m=>{try{return marketView(m);}catch{return null;}}).filter(m=>m?.tradeable);
+ const all=(raw?.markets??[]).filter(m=>!sideBet(m)).map(m=>{try{return marketView({...m,tags:m.tags??raw.tags});}catch{return null;}}).filter(m=>m?.tradeable);
  for(const m of all)knownMarkets.set(m.conditionId,m.marketId);
  const yes=m=>Number(m.outcomes[0]?.probability??0);
  const value=all.length>1?{eventId:String(raw.id),title:raw.title,markets:all.sort((a,b)=>yes(b)-yes(a))}:null;
@@ -274,7 +276,7 @@ export async function eventOf(marketId){
  return value;
 }
 export async function market(id){
- if(!/^\d{1,15}$/.test(id??''))throw new Error('Market not found');const raw=await request('gamma','/markets/'+id),view=marketView(raw);
+ if(!/^\d{1,15}$/.test(id??''))throw new Error('Market not found');const raw=await request('gamma','/markets/'+id+'?include_tag=true'),view=marketView(raw);
  if(!view)throw new Error('Market details unavailable');knownMarkets.set(view.conditionId,view.marketId);return {raw,view};
 }
 const histories=new Map();
