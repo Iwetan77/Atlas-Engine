@@ -41,3 +41,20 @@ test('Football opens from the kept list at once, and an old copy is refreshed be
     Date.now = realNow;
   }
 });
+
+test('All opens from the kept list too, never from Polymarket live', async () => {
+  const realFetch = globalThis.fetch;
+  const asked = [];
+  globalThis.fetch = async (url) => {
+    asked.push(String(url));
+    return new Response(JSON.stringify(Array.from({length: 40}, (_, i) => event(100 + i, 'Event ' + i, [market(100 + i)]))), {status: 200});
+  };
+  try {
+    await keptList('');
+    assert.equal(asked.length, 1);
+    assert.equal((await markets({country: 'KE'})).events.length, 30);
+    assert.equal(asked.length, 1, 'nothing more was asked');
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

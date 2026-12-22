@@ -194,8 +194,9 @@ export function keepListsWarm({every=3*60000}={}){
  return ()=>clearInterval(timer);
 }
 async function topicList(topic,offset,country){
- if(topic&&offset===0){
-  const events=rank(await keptList(topic),country).map(({event,topic:t})=>{try{return eventView(event,t);}catch{return null;}}).filter(Boolean);
+ // All ('') as well: it was the one chip still waiting on Polymarket live, 5 to 10 seconds (2026-12-22).
+ if(offset===0){
+  const events=rank(await keptList(topic),country).map(({event,topic:t})=>{try{return eventView(event,t);}catch{return null;}}).filter(Boolean).slice(0,30);
   return {markets:[],events,nextOffset:null};
  }
  const [raw,found]=await Promise.all([
