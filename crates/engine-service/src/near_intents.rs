@@ -4583,11 +4583,41 @@ pub(super) async fn asset_chain(state: &AppState, asset_id: &str) -> Option<(Str
             coin.rsplit("::").next().unwrap_or(coin).to_owned(),
         ));
     }
-    let token = token_by_id(state, asset_id.strip_prefix("near:")?)
+    let id = asset_id.strip_prefix("near:")?;
+    // A name needs no fresh price: the last list, however old, then the id itself, and only then
+    // 1Click, so its outage can't hold up a page of numbers (2026-12-23).
+    let held = state.near.tokens.lock().ok().and_then(|held| {
+        held.as_ref()
+            .and_then(|(_, list)| list.iter().find(|t| t.asset_id == id).cloned())
+    });
+    if let Some(token) = held {
+        let symbol = display_symbol(&token);
+        return Some((token.blockchain, symbol));
+    }
+    if let Some((chain, symbol)) = coin_of_id(id) {
+        return Some((chain.into(), symbol.into()));
+    }
+    let token = tokio::time::timeout(Duration::from_secs(3), token_by_id(state, id))
         .await
+        .ok()?
         .ok()??;
     let symbol = display_symbol(&token);
     Some((token.blockchain, symbol))
+}
+
+// A chain's own coin, as 1Click's id spells it.
+fn coin_of_id(id: &str) -> Option<(&'static str, &'static str)> {
+    Some(match id {
+        "nep141:wrap.near" => ("near", "NEAR"),
+        "nep141:sui.omft.near" => ("sui", "SUI"),
+        "nep141:sol.omft.near" => ("solana", "SOL"),
+        "nep141:btc.omft.near" => ("btc", "BTC"),
+        "nep141:eth.omft.near" => ("eth", "ETH"),
+        "nep141:base.omft.near" => ("base", "ETH"),
+        "nep141:arb.omft.near" => ("arb", "ETH"),
+        "nep245:v2_1.omni.hot.tg:143_11111111111111111111" => ("monad", "MON"),
+        _ => return None,
+    })
 }
 
 async fn token_by_id(state: &AppState, id: &str) -> Result<Option<Token>, ApiError> {
@@ -9429,6 +9459,16 @@ mod tests {
     fn quoted_unit_price_uses_usdc_and_display_currency_scales() {
         let p = unit_price(1_000_000, 35_000_000_000_000_000_000, 18, "USD", 1_000_000);
         assert_eq!(p["amount"], "0.028571428571");
+    }
+    #[test]
+    fn a_chains_own_coin_is_named_without_asking_1click() {
+        assert_eq!(coin_of_id("nep141:wrap.near"), Some(("near", "NEAR")));
+        assert_eq!(coin_of_id("nep141:sui.omft.near"), Some(("sui", "SUI")));
+        assert_eq!(
+            coin_of_id("nep245:v2_1.omni.hot.tg:143_11111111111111111111"),
+            Some(("monad", "MON"))
+        );
+        assert_eq!(coin_of_id("nep141:some-other-coin.near"), None);
     }
     #[test]
     fn venue_usd_value_preserves_six_decimal_places() {

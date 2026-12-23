@@ -309,6 +309,15 @@ fn short(address: &str) -> String {
     let start = address.strip_prefix("0x").unwrap_or(address);
     format!("{}…", start.chars().take(4).collect::<String>())
 }
+// Every outside service HQ asks has its own limit, and they're asked together, so one that's down
+// costs a name or a count, never the page (HQ gives up at 30 seconds).
+async fn names_catalog(state: &AppState) -> Arc<Vec<markets::Asset>> {
+    tokio::time::timeout(Duration::from_secs(8), markets::catalog(&state.markets))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default()
+}
 // A pasted coin's own symbol, looked up only for the few top assets.
 async fn symbol_of(state: &AppState, asset_id: &str, fallback: String) -> String {
     match tokio::time::timeout(
@@ -349,7 +358,7 @@ async fn signups(state: &AppState) -> Option<Value> {
     let response = http
         .post(format!("{bridge_url}/internal/owner/users"))
         .json(&json!({}))
-        .timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(8))
         .send()
         .await
         .ok()?
@@ -373,9 +382,7 @@ async fn gather(state: &AppState) -> Result<Value, ApiError> {
         let pg = pg.clone();
         async move { pg.query(sql, &[]).await.map_err(unavailable) }
     };
-    let catalog = markets::catalog(&state.markets).await.unwrap_or_default();
-    let signups = signups(state);
-    let (trades, receipts, ramps, links, perps, cross, quotes, people, signups) = tokio::join!(
+    let (trades, receipts, ramps, links, perps, cross, quotes, people, signups, catalog) = tokio::join!(
         rows("SELECT user_id, asset_id, side, usdc_units, filled_at_ms FROM atlas_trades"),
         rows("SELECT owner, payload FROM atlas_receipts"),
         rows("SELECT owner, payload FROM atlas_daya_ramps"),
@@ -393,7 +400,8 @@ async fn gather(state: &AppState) -> Result<Value, ApiError> {
                   UNION SELECT user_id FROM atlas_email_contacts UNION SELECT user_id FROM atlas_balance_memory
                   UNION SELECT user_id FROM atlas_trades) u)"
         ),
-        signups,
+        signups(state),
+        names_catalog(state),
     );
     let (trades, receipts, ramps, links, perps, cross, quotes, people) = (
         trades?, receipts?, ramps?, links?, perps?, cross?, quotes?, people?,
@@ -678,15 +686,23 @@ async fn gather(state: &AppState) -> Result<Value, ApiError> {
     let mut top: Vec<_> = assets.into_iter().collect();
     top.sort_by(|a, b| b.1 .1.total_cmp(&a.1 .1));
     top.truncate(8);
-    let mut top_assets = Vec::new();
-    for ((asset_id, chain), (symbol, usd, n)) in top {
-        let symbol = if symbol.ends_with('…') {
-            symbol_of(state, &asset_id, symbol).await
-        } else {
-            symbol
-        };
-        top_assets.push(json!({"symbol":symbol,"chain":chain,"usd":usd,"count":n}));
+    // The names are looked up together, not one after another.
+    let mut lookups = tokio::task::JoinSet::new();
+    for (i, ((asset_id, _), (symbol, _, _))) in top.iter().enumerate() {
+        if symbol.ends_with('…') {
+            let (state, asset_id, symbol) = (state.clone(), asset_id.clone(), symbol.clone());
+            lookups.spawn(async move { (i, symbol_of(&state, &asset_id, symbol).await) });
+        }
     }
+    while let Some(found) = lookups.join_next().await {
+        if let Ok((i, symbol)) = found {
+            top[i].1 .0 = symbol;
+        }
+    }
+    let top_assets: Vec<Value> = top
+        .into_iter()
+        .map(|((_, chain), (symbol, usd, n))| json!({"symbol":symbol,"chain":chain,"usd":usd,"count":n}))
+        .collect();
 
     let mut by_country: BTreeMap<String, u64> = BTreeMap::new();
     for country in countries(&pg).await.into_values() {
@@ -841,7 +857,7 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
         let pg = pg.clone();
         async move { pg.query(sql, &[]).await.map_err(unavailable) }
     };
-    let (names, trades, receipts, ramps, perps, intents, links, joined, country_of) = tokio::join!(
+    let (names, trades, receipts, ramps, perps, intents, links, joined, country_of, catalog) = tokio::join!(
         rows(
             "SELECT e.user_id, h.handle, e.email FROM atlas_email_contacts e LEFT JOIN atlas_handles h USING (user_id)
              UNION SELECT h.user_id, h.handle, NULL FROM atlas_handles h
@@ -855,11 +871,11 @@ async fn gather_live(state: &AppState) -> Result<Value, ApiError> {
         rows("SELECT owner, payload FROM atlas_cashlinks"),
         signups(state),
         countries(&pg),
+        names_catalog(state),
     );
     let (names, trades, receipts, ramps, perps, intents, links) =
         (names?, trades?, receipts?, ramps?, perps?, intents?, links?);
     let parse = |raw: String| serde_json::from_str::<Value>(&raw).unwrap_or(Value::Null);
-    let catalog = markets::catalog(&state.markets).await.unwrap_or_default();
 
     let mut movers: HashMap<String, Mover> = HashMap::new();
     let mut events: Vec<Value> = Vec::new();
