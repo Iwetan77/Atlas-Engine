@@ -181,6 +181,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     daya::keep_checked(state.clone());
     // Perps alerts by email (liquidations, take-profit and stop-loss closes, close calls).
     emails::keep_watching(state.clone());
+    emails::keep_checked(state.clone());
     push::keep_delivering(state.clone());
     price_alerts::keep_watching(state.clone());
     keep_memory_in_check(state.clone());
@@ -560,6 +561,9 @@ async fn health(State(state): State<AppState>) -> Json<serde_json::Value> {
         "hyperliquid": hl::usage(&state),
         // Bank transfers: whether Daya's key and webhook secret are set, and its last no-money check.
         "daya": daya::health(),
+        // Emails: whether Senviok still counts Atlas's domain as verified, and what became of the
+        // latest ones. Statuses only, never an address or a subject.
+        "emails": emails::health(),
     }))
 }
 
