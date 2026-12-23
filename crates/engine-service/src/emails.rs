@@ -948,6 +948,121 @@ pub(super) async fn update_settings(
     settings(State(state), headers).await
 }
 
+// ---- Did they arrive? ----
+
+// Senviok answers a send with "accepted", and only its log says whether it was delivered. Atlas
+// never looked, so cash-out emails went missing with every one marked sent (2026-12-23).
+const CHECK_EVERY: Duration = Duration::from_secs(30 * 60);
+static CHECK: std::sync::LazyLock<Mutex<Value>> = std::sync::LazyLock::new(Default::default);
+
+pub(super) fn health() -> Value {
+    CHECK.lock().map(|c| c.clone()).unwrap_or_default()
+}
+
+pub(super) fn keep_checked(state: AppState) {
+    if state.emails.key.is_none() {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(20)).await;
+        loop {
+            let found = state.emails.check().await;
+            if let Ok(mut held) = CHECK.lock() {
+                *held = found;
+            }
+            tokio::time::sleep(CHECK_EVERY).await;
+        }
+    });
+}
+
+impl EmailState {
+    async fn ask(&self, path: &str) -> Result<Value, String> {
+        let base = API.trim_end_matches("/emails");
+        let response = self
+            .http
+            .get(format!("{base}/{path}"))
+            .bearer_auth(self.key.as_deref().unwrap_or_default())
+            .send()
+            .await
+            .map_err(|_| "no answer".to_string())?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(format!("answered {}", status.as_u16()));
+        }
+        response.json().await.map_err(|_| "unreadable".to_string())
+    }
+
+    async fn check(&self) -> Value {
+        let (domains, log, blocked) = tokio::join!(
+            self.ask("domains"),
+            self.ask("analytics/logs?channel=email&take=10&sortOrder=desc"),
+            self.ask("suppressions"),
+        );
+        let name = self.from.rsplit('@').next().unwrap_or_default();
+        let domain = domains.map(|d| domain_in(&d, name));
+        // The DNS records Senviok expects, by name, to compare with what the domain has.
+        let records = match domain.as_ref().ok().and_then(|d| d["id"].as_str()) {
+            Some(id)
+                if id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) =>
+            {
+                self.ask(&format!("domains/{id}/dkim"))
+                    .await
+                    .map(|r| record_names(&r))
+            }
+            _ => Ok(Vec::new()),
+        };
+        json!({"at": now(),
+            "domain": domain.map_or_else(|e| json!(e), |d| d["status"].clone()),
+            "records": records.map_or_else(|e| json!(e), |r| json!(r)),
+            "latest": log.map_or_else(|e| json!(e), |l| json!(statuses(&l))),
+            "suppressed": blocked.map_or_else(|e| json!(e), |b| json!(rows(&b).len()))})
+    }
+}
+
+// The rows of a list answer, bare or under a key ("logs", "domains").
+fn rows(answer: &Value) -> Vec<Value> {
+    answer
+        .as_array()
+        .or_else(|| answer.as_object()?.values().find_map(Value::as_array))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn domain_in(answer: &Value, name: &str) -> Value {
+    rows(answer)
+        .into_iter()
+        .find(|d| {
+            d["name"]
+                .as_str()
+                .is_some_and(|n| n.eq_ignore_ascii_case(name))
+        })
+        .unwrap_or_else(|| json!({"status": "not added"}))
+}
+
+fn record_names(answer: &Value) -> Vec<String> {
+    rows(answer)
+        .iter()
+        .filter_map(|r| r["name"].as_str().or_else(|| r.as_str()))
+        .map(|n| n.chars().take(120).collect())
+        .collect()
+}
+
+fn statuses(log: &Value) -> Vec<String> {
+    rows(log)
+        .iter()
+        .map(|m| {
+            m["status"]
+                .as_str()
+                .unwrap_or("unknown")
+                .chars()
+                .take(20)
+                .collect()
+        })
+        .collect()
+}
+
 // ---- Perps alerts ----
 
 // Every minute: for each watched perps account, a liquidation, a take-profit or stop-loss that
@@ -1185,6 +1300,21 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_delivery_check_reports_statuses_and_never_people() {
+        let log = json!({"logs": [
+            {"status": "failed", "toAddress": "ada@example.com", "subject": "₦5,000 sent to your bank"},
+            {"status": "delivered", "toAddress": "ada@example.com"}, {}]});
+        assert_eq!(statuses(&log), ["failed", "delivered", "unknown"]);
+        let domains = json!([{"id": "d1", "name": "JustAtlas.xyz", "status": "pending"}]);
+        assert_eq!(domain_in(&domains, "justatlas.xyz")["status"], "pending");
+        assert_eq!(
+            domain_in(&json!([]), "justatlas.xyz")["status"],
+            "not added"
+        );
+        let dkim = json!({"tokens": [{"name": "abc._domainkey.justatlas.xyz", "value": "x", "type": "CNAME"}, "def"]});
+        assert_eq!(record_names(&dkim), ["abc._domainkey.justatlas.xyz", "def"]);
+    }
     #[test]
     fn emails_greet_by_first_name_from_ebube() {
         let m = receipt_message(
