@@ -42,6 +42,9 @@ pub(super) struct NearState {
     recoveries: Arc<Mutex<HashMap<String, SuiRecovery>>>,
     intents: Arc<Mutex<HashMap<String, StoredIntent>>>,
     tokens: Arc<Mutex<Option<(Instant, Vec<Token>)>>>,
+    // One reader of 1Click's list at a time, and when it last failed.
+    tokens_gate: Arc<tokio::sync::Mutex<()>>,
+    tokens_down: Arc<Mutex<Option<Instant>>>,
     icons: Arc<Mutex<HashMap<String, String>>>,
     icon_http: reqwest::Client,
     // The tokens CoinGecko has reviewed and lists, per chain Atlas supports (lowercase addresses),
@@ -494,6 +497,8 @@ impl NearState {
             recoveries: Arc::new(Mutex::new(HashMap::new())),
             intents: Arc::new(Mutex::new(HashMap::new())),
             tokens: Arc::new(Mutex::new(None)),
+            tokens_gate: Arc::default(),
+            tokens_down: Arc::default(),
             icons: Arc::new(Mutex::new(HashMap::new())),
             icon_http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(6))
@@ -558,13 +563,48 @@ impl NearState {
         }
         listed
     }
+    fn fresh_tokens(&self) -> Result<Option<Vec<Token>>, ApiError> {
+        Ok(self
+            .tokens
+            .lock()
+            .map_err(internal)?
+            .as_ref()
+            .filter(|(at, _)| at.elapsed() < Duration::from_secs(60))
+            .map(|(_, list)| list.clone()))
+    }
+    // 1Click's coins and prices, shared for a minute. When 1Click is down it takes 26 seconds to say
+    // so (2026-12-23), and every screen that asked waited for it in turn. Now one request asks, waits
+    // ten seconds at most, and the rest are told at once for the next half minute. An old list is
+    // never served: its prices size real trades.
     async fn tokens(&self) -> Result<Vec<Token>, ApiError> {
-        if let Some((at, list)) = self.tokens.lock().map_err(internal)?.as_ref() {
-            if at.elapsed() < Duration::from_secs(60) {
-                return Ok(list.clone());
-            }
+        self.tokens_from(self.client.tokens()).await
+    }
+    async fn tokens_from<E: std::fmt::Display>(
+        &self,
+        fetch: impl std::future::Future<Output = Result<Vec<Token>, E>>,
+    ) -> Result<Vec<Token>, ApiError> {
+        if let Some(list) = self.fresh_tokens()? {
+            return Ok(list);
         }
-        let list = self.client.tokens().await.map_err(venue)?;
+        let _one = self.tokens_gate.lock().await;
+        if let Some(list) = self.fresh_tokens()? {
+            return Ok(list);
+        }
+        if recently(*self.tokens_down.lock().map_err(internal)?) {
+            return Err(venue(ONE_CLICK_DOWN));
+        }
+        let list = match tokio::time::timeout(ONE_CLICK_WAIT, fetch).await {
+            Ok(Ok(list)) => list,
+            failed => {
+                *self.tokens_down.lock().map_err(internal)? = Some(Instant::now());
+                match failed {
+                    Ok(Err(error)) => eprintln!("1Click's coin list failed: {error}"),
+                    _ => eprintln!("1Click's coin list took too long"),
+                }
+                return Err(venue(ONE_CLICK_DOWN));
+            }
+        };
+        *self.tokens_down.lock().map_err(internal)? = None;
         *self.tokens.lock().map_err(internal)? = Some((Instant::now(), list.clone()));
         let state = self.clone();
         let image_tokens = list.clone();
@@ -854,6 +894,11 @@ impl NearState {
                 _=>None
             })
     }
+}
+const ONE_CLICK_DOWN: &str = "This isn't available for a moment. Try again shortly.";
+const ONE_CLICK_WAIT: Duration = Duration::from_secs(10);
+fn recently(failed: Option<Instant>) -> bool {
+    failed.is_some_and(|at| at.elapsed() < Duration::from_secs(30))
 }
 fn venue(error: impl std::fmt::Display) -> ApiError {
     (StatusCode::BAD_GATEWAY, error.to_string())
@@ -8829,6 +8874,32 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn one_click_down_is_asked_once_and_everyone_else_hears_at_once() {
+        let state = super::NearState::new().await.unwrap();
+        let asked = std::sync::atomic::AtomicU32::new(0);
+        let ask = |answer: Result<Vec<super::Token>, String>| {
+            let asked = &asked;
+            state.tokens_from(async move {
+                asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                answer
+            })
+        };
+        let down = || Err("500 Internal server error".to_string());
+        // Three screens at once while 1Click fails: one request, and no venue text shown.
+        let (a, b, c) = tokio::join!(ask(down()), ask(down()), ask(down()));
+        for answer in [a, b, c] {
+            assert_eq!(answer.unwrap_err().1, super::ONE_CLICK_DOWN);
+        }
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
+        // Half a minute later it's asked again, and a good list is shared.
+        *state.tokens_down.lock().unwrap() =
+            std::time::Instant::now().checked_sub(std::time::Duration::from_secs(31));
+        assert!(ask(Ok(Vec::new())).await.is_ok());
+        assert!(ask(down()).await.is_ok());
+        assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
     #[tokio::test]
     #[ignore = "reads live DexScreener and GeckoTerminal; no signatures or transactions"]
     async fn live_wal_and_deep_found() {
