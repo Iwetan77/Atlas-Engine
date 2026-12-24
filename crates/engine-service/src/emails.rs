@@ -993,10 +993,12 @@ impl EmailState {
     }
 
     async fn check(&self) -> Value {
-        let (domains, log, blocked) = tokio::join!(
+        let (domains, log, blocked, totals) = tokio::join!(
             self.ask("domains"),
-            self.ask("analytics/logs?channel=email&take=10&sortOrder=desc"),
+            // No channel filter: "email" found nothing (2026-12-23), and Atlas sends only email.
+            self.ask("analytics/logs?take=10&sortOrder=desc"),
             self.ask("suppressions"),
+            self.ask("analytics/stats"),
         );
         let name = self.from.rsplit('@').next().unwrap_or_default();
         let domain = domains.map(|d| domain_in(&d, name));
@@ -1007,16 +1009,19 @@ impl EmailState {
                     .chars()
                     .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c)) =>
             {
-                self.ask(&format!("domains/{id}/dkim"))
-                    .await
-                    .map(|r| record_names(&r))
+                self.ask(&format!("domains/{id}/dkim")).await
             }
-            _ => Ok(Vec::new()),
+            _ => Ok(Value::Null),
         };
-        json!({"at": now(),
+        // Field names only, so an empty list can be told from an answer read wrongly.
+        let shapes = json!({"log": log.as_ref().map(|l| shape(l, 2)).unwrap_or_default(),
+            "records": records.as_ref().map(|r| shape(r, 2)).unwrap_or_default(),
+            "totals": totals.as_ref().map(|t| shape(t, 2)).unwrap_or_default()});
+        json!({"at": now(), "shapes": shapes,
             "domain": domain.map_or_else(|e| json!(e), |d| d["status"].clone()),
-            "records": records.map_or_else(|e| json!(e), |r| json!(r)),
+            "records": records.map_or_else(|e| json!(e), |r| json!(record_names(&r))),
             "latest": log.map_or_else(|e| json!(e), |l| json!(statuses(&l))),
+            "totals": totals.map_or_else(|e| json!(e), |t| counts(&t)),
             "suppressed": blocked.map_or_else(|e| json!(e), |b| json!(rows(&b).len()))})
     }
 }
@@ -1047,6 +1052,29 @@ fn record_names(answer: &Value) -> Vec<String> {
         .filter_map(|r| r["name"].as_str().or_else(|| r.as_str()))
         .map(|n| n.chars().take(120).collect())
         .collect()
+}
+
+// What an answer is made of: its field names and list lengths, never a value.
+fn shape(answer: &Value, depth: u8) -> Value {
+    match answer {
+        Value::Object(fields) if depth > 0 => fields
+            .iter()
+            .map(|(k, v)| (k.clone(), shape(v, depth - 1)))
+            .collect::<serde_json::Map<_, _>>()
+            .into(),
+        Value::Object(_) => json!("object"),
+        Value::Array(items) => json!(format!("list of {}", items.len())),
+        Value::Null => json!("null"),
+        Value::Bool(_) => json!("bool"),
+        Value::Number(_) => json!("number"),
+        Value::String(_) => json!("text"),
+    }
+}
+
+// Senviok's own totals, numbers only.
+fn counts(stats: &Value) -> Value {
+    json!({"all": stats["totalMessages"].as_u64(), "sent": stats["totalSent"].as_u64(),
+        "failed": stats["totalFailed"].as_u64()})
 }
 
 fn statuses(log: &Value) -> Vec<String> {
@@ -1306,6 +1334,16 @@ mod tests {
             {"status": "failed", "toAddress": "ada@example.com", "subject": "₦5,000 sent to your bank"},
             {"status": "delivered", "toAddress": "ada@example.com"}, {}]});
         assert_eq!(statuses(&log), ["failed", "delivered", "unknown"]);
+        assert_eq!(
+            shape(
+                &json!({"data": {"logs": [{"toAddress": "ada@example.com"}], "from": "ada"}}),
+                2
+            ),
+            json!({"data": {"logs": "list of 1", "from": "text"}})
+        );
+        let stats = json!({"totalMessages": 21, "totalSent": 0, "totalFailed": 21,
+            "daily": [{"date": "2026-12-21"}]});
+        assert_eq!(counts(&stats), json!({"all": 21, "sent": 0, "failed": 21}));
         let domains = json!([{"id": "d1", "name": "JustAtlas.xyz", "status": "pending"}]);
         assert_eq!(domain_in(&domains, "justatlas.xyz")["status"], "pending");
         assert_eq!(
