@@ -56,6 +56,8 @@ struct SendQuote {
     recipient_wallet: String,
     label: String,
     currency: String,
+    // A friend paid in another currency: what they get in it, for the confirmation.
+    they_get: Option<String>,
     usdc_units: u128,
     expires: u64,
     plan: Option<Value>,
@@ -97,6 +99,11 @@ async fn send_costs(
         markets::fee_room(moved.amount_in_units.saturating_sub(usdc)),
         0,
     ))
+}
+
+// What `units` of USDC are worth in a currency, in its micros.
+fn in_currency(units: u128, rate: u128) -> u128 {
+    units.saturating_mul(rate) / 1_000_000
 }
 
 // The quoted fee already has room for Relay's price moving a hair, and is the most a send may
@@ -324,9 +331,14 @@ pub(super) struct BankResolve {
     account_number: String,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct SendRequest {
     destination: Destination,
     amount: Money,
+    // Set when a friend is paid in their country's currency: the sender's own, for the fee and what
+    // leaves their balance.
+    #[serde(default)]
+    display_currency: Option<String>,
 }
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -1017,7 +1029,23 @@ pub(super) async fn send_quote(
                 / rate
         }
     };
-    markets::check_limits(gift_units, &req.amount.currency, rate)?;
+    // Paid in their currency: from here on, everything is said in the sender's own.
+    let own = match req.display_currency.as_deref() {
+        Some(own) if friend.is_some() && own != req.amount.currency => {
+            markets::checked_currency(own)?;
+            Some((own.to_owned(), app_balance::fx_rate(own).await?))
+        }
+        _ => None,
+    };
+    let receive = money_usdc(gift_units, &req.amount.currency, rate)?;
+    let they_get = own
+        .is_some()
+        .then(|| markets::say_micros(amount, &req.amount.currency));
+    let (currency, rate, amount) = match own {
+        Some((own, own_rate)) => (own, own_rate, in_currency(gift_units, own_rate)),
+        None => (req.amount.currency, rate, amount),
+    };
+    markets::check_limits(gift_units, &currency, rate)?;
     // A link also carries what paying out its claim costs, so the friend gets it all.
     let mut fee_units = match &link {
         Some((escrow, _)) => cashlinks::claim_fee(&state, &wallet, escrow, gift_units).await,
@@ -1062,7 +1090,7 @@ pub(super) async fn send_quote(
             arc,
             network: network_units,
             gas: gas_units,
-            currency: &req.amount.currency,
+            currency: &currency,
             rate,
         };
         return Err(match &bank {
@@ -1083,7 +1111,8 @@ pub(super) async fn send_quote(
             sender_wallet: wallet,
             recipient_wallet: recipient,
             label: label.clone(),
-            currency: req.amount.currency.clone(),
+            currency: currency.clone(),
+            they_get,
             usdc_units,
             expires,
             plan: None,
@@ -1115,18 +1144,13 @@ pub(super) async fn send_quote(
         return Ok(Json(answer));
     }
     // The network fee goes on top: in Fee and "You pay" here, as on the confirmation.
-    let send = money_usdc(
-        usdc_units + network_units + gas_units,
-        &req.amount.currency,
-        rate,
-    )?;
-    let receive = money_usdc(gift_units, &req.amount.currency, rate)?;
-    let fee = money_usdc(fee_units + network_units, &req.amount.currency, rate)?;
+    let send = money_usdc(usdc_units + network_units + gas_units, &currency, rate)?;
+    let fee = money_usdc(fee_units + network_units, &currency, rate)?;
     let mut answer = json!({"quoteId":quote_id,"destinationLabel":label,"send":send,
         "receive":receive,"fee":fee,"feeBreakdown":[],"eta":"After confirmation",
         "expiresAtUnixMs":expires});
     if gas_units > 0 {
-        answer["gasTopup"] = money_usdc(gas_units, &req.amount.currency, rate)?;
+        answer["gasTopup"] = money_usdc(gas_units, &currency, rate)?;
     }
     Ok(Json(answer))
 }
@@ -1281,6 +1305,9 @@ async fn execute_send_inner(
         json!({"label":"Send to","value":quote.label}),
         json!({"label":"Amount","value":markets::say_money(quote.usdc_units,&quote.currency,rate)}),
     ];
+    if let Some(get) = &quote.they_get {
+        summary.insert(1, json!({"label":"They get","value":get}));
+    }
     // One fee: a cash link's claim delivery and any network cost together.
     let mut charged = fee.unwrap_or(0);
     if let Some((_, note, gift)) = &quote.link {
@@ -1477,6 +1504,26 @@ mod tests {
             text,
             "Not enough in Spendable. You need ₦200.00 and have ₦201.67. ₦1,359.00 is on Arc."
         );
+    }
+
+    #[test]
+    fn a_friend_paid_in_their_currency_is_reviewed_in_the_senders() {
+        // The app's two shapes: with the sender's own currency, and without it.
+        let theirs: SendRequest = serde_json::from_value(json!({
+            "destination":{"type":"atlas","handle":"ada"},
+            "amount":{"amount":"50.00","currency":"CAD"},"displayCurrency":"NGN"}))
+        .unwrap();
+        assert_eq!(theirs.display_currency.as_deref(), Some("NGN"));
+        let plain: SendRequest = serde_json::from_value(json!({
+            "destination":{"type":"atlas","handle":"ada"},
+            "amount":{"amount":"5000","currency":"NGN"}}))
+        .unwrap();
+        assert_eq!(plain.display_currency, None);
+        // CA$50 at 1.40 is 35.714285 USDC, which is ₦48,535.71 at ₦1,359.
+        let units = 50_000_000 * 1_000_000 / 1_400_000;
+        assert_eq!(in_currency(units, 1_359_000_000), 48_535_713_315);
+        // Never more than what was typed, by a hair at most.
+        assert!(in_currency(units, 1_400_000) <= 50_000_000);
     }
 
     #[test]
